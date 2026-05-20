@@ -1,8 +1,9 @@
 // pages/Orders.jsx — Clinic prescription orders (real-time from Firestore)
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Download } from 'lucide-react';
 import { db } from '../firebase';
 import { collection, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy } from 'firebase/firestore';
+import { useInventory } from '../contexts/InventoryContext';
 
 const BRANCH_MAP = {
   pharmacy_october: { name: 'October Branch',      address: '6th of October City, Giza' },
@@ -29,6 +30,18 @@ const STATUS_CONFIG = {
   rejected:               { bg: 'bg-red-100',    text: 'text-red-800',    label: 'Rejected',               icon: '❌' },
 };
 
+const SUBSTITUTIONS = {
+  paracetamol: ['Panadol', 'Tylenol'],
+  panadol: ['Paracetamol', 'Tylenol'],
+  ibuprofen: ['Advil', 'Nurofen', 'Brufen'],
+  advil: ['Ibuprofen', 'Nurofen'],
+  amoxicillin: ['Keflex', 'Cefalexin', 'Augmentin'],
+  cefalexin: ['Keflex', 'Amoxicillin'],
+  cetirizine: ['Zyrtec', 'Loratadine', 'Fexofenadine'],
+  loratadine: ['Cetirizine', 'Claritine'],
+  azithromycin: ['Zithromax', 'Zmax'],
+};
+
 export default function Orders() {
   const branchId   = sessionStorage.getItem('pharmacy_branch')      || '';
   const branchName = sessionStorage.getItem('pharmacy_branch_name') || '';
@@ -48,33 +61,134 @@ export default function Orders() {
   const [selectedSuggestion, setSelectedSuggestion] = useState(null);
 
   const API_BASE = 'http://127.0.0.1:8000/api';
+  const { inventory, validateInventoryItem } = useInventory();
 
-  // ── On modal open: fetch curated substitutes for ALL medicines ──────────
+  const normalizeName = useCallback((value) => String(value || '').trim().toLowerCase(), []);
+  const getMedicineQuantity = useCallback((med) => Number(med.quantity || med.qty || 1) || 1, []);
+  const getMedicineValidation = useCallback((med) => validateInventoryItem({
+    ...med,
+    quantity: getMedicineQuantity(med),
+  }), [validateInventoryItem, getMedicineQuantity]);
+  const getUnavailableMedications = useCallback((meds) => (meds || []).filter(m => getMedicineValidation(m).status !== 'valid'), [getMedicineValidation]);
+
+  const searchInventory = useCallback((query) => {
+    const normalized = normalizeName(query);
+    if (!normalized) return [];
+    return inventory
+      .filter(item => normalizeName(item.name).includes(normalized))
+      .map(item => ({
+        ...item,
+        name: item.name,
+        stock: item.stock,
+        unit: item.unit || 'units',
+        available: item.stock > 0,
+        dosage: item.strength || item.dosage || '',
+      }))
+      .sort((a, b) => (b.stock || 0) - (a.stock || 0))
+      .slice(0, 10);
+  }, [inventory, normalizeName]);
+
+  const getLocalSubstituteGroups = useCallback((meds) => {
+    return (meds || []).map((med) => {
+      const mappedNames = SUBSTITUTIONS[normalizeName(med.name || med.medicationName)];
+      if (!mappedNames?.length) return null;
+      const substitutes = mappedNames
+        .map(name => inventory.find(item => normalizeName(item.name) === normalizeName(name)))
+        .filter(Boolean)
+        .map(item => ({
+          ...item,
+          name: item.name,
+          available: item.stock > 0,
+          unit: item.unit || 'units',
+          dosage: item.strength || item.dosage || '',
+        }));
+      return substitutes.length ? {
+        medicine: med.name || med.medicationName,
+        generic: med.dosage || med.strength || '',
+        substitutes,
+      } : null;
+    }).filter(Boolean);
+  }, [inventory, normalizeName]);
+
+  const mergeSubstituteGroups = useCallback((backendGroups, localGroups) => {
+    const merged = [];
+    const backendMap = new Map((backendGroups || []).map(group => [normalizeName(group.medicine), group]));
+
+    for (const local of localGroups) {
+      const key = normalizeName(local.medicine);
+      const backend = backendMap.get(key);
+      if (backend) {
+        const existing = new Set((backend.substitutes || []).map(s => normalizeName(s.name)));
+        const combined = [
+          ...backend.substitutes,
+          ...local.substitutes.filter(s => !existing.has(normalizeName(s.name))),
+        ];
+        merged.push({ ...backend, substitutes: combined });
+      } else {
+        merged.push(local);
+      }
+    }
+
+    for (const backend of backendGroups || []) {
+      if (!backendMap.has(normalizeName(backend.medicine))) {
+        merged.push(backend);
+      }
+    }
+
+    return merged;
+  }, [normalizeName]);
+
+  // ── On modal open: fetch curated substitutes for unavailable medicines first ──────────
   useEffect(() => {
     if (!substituteModal || !selectedRx) { setGroupedSubs([]); setSuggestions([]); return; }
 
     const meds = selectedRx.medications || [];
-    const names = meds.map(m => m.name).filter(Boolean);
+    const unavailable = getUnavailableMedications(meds);
+    const names = (unavailable.length ? unavailable : meds).map(m => m.name).filter(Boolean);
     if (!names.length && selectedRx.medicationName) names.push(selectedRx.medicationName);
     if (!names.length) return;
 
     setSuggestionsLoading(true);
+    const localGroups = getLocalSubstituteGroups(unavailable.length ? unavailable : meds);
     fetch(`${API_BASE}/medicines/substitutes/?names=${encodeURIComponent(names.join(','))}`)
       .then(r => r.ok ? r.json() : null)
-      .then(data => { if (data?.results) setGroupedSubs(data.results); })
-      .catch(() => {})
+      .then(data => {
+        const backendGroups = data?.results || [];
+        setGroupedSubs(mergeSubstituteGroups(backendGroups, localGroups));
+      })
+      .catch(() => {
+        setGroupedSubs(localGroups);
+      })
       .finally(() => setSuggestionsLoading(false));
-  }, [substituteModal, selectedRx]);
+  }, [substituteModal, selectedRx, getUnavailableMedications]);
 
   // ── Free-text search (debounced) ────────────────────────────────────────
   useEffect(() => {
     if (!substituteModal) { setSuggestions([]); return; }
     if (substituteMedicine.length < 2) { setSuggestions([]); return; }
     const t = setTimeout(async () => {
+      const localResults = searchInventory(substituteMedicine);
+      let remoteResults = [];
       try {
         const res = await fetch(`${API_BASE}/medicines/suggestions/?q=${encodeURIComponent(substituteMedicine)}`);
-        if (res.ok) setSuggestions((await res.json()).suggestions || []);
-      } catch (_) {}
+        if (res.ok) {
+          const data = await res.json();
+          remoteResults = (data?.suggestions || []).map(item => ({
+            ...item,
+            available: item.available ?? (item.stock > 0),
+            unit: item.unit || 'units',
+          }));
+        }
+      } catch (_) {
+        // ignore network errors and fallback to local inventory
+      }
+
+      const dedup = new Map();
+      [...localResults, ...remoteResults].forEach(item => {
+        const key = normalizeName(item.name);
+        if (!dedup.has(key)) dedup.set(key, item);
+      });
+      setSuggestions(Array.from(dedup.values()));
     }, 300);
     return () => clearTimeout(t);
   }, [substituteMedicine, substituteModal]);
@@ -249,8 +363,10 @@ export default function Orders() {
             const DELIVERY_FEE = 25;
 
             // Total: sum of (qty × price) per med + delivery fee if applicable
-            const medsTotal  = meds.reduce((sum, m) => sum + ((m.quantity || 1) * (m.price || 0)), 0);
+            const medsTotal  = meds.reduce((sum, m) => sum + ((getMedicineQuantity(m)) * (m.price || 0)), 0);
             const orderTotal = medsTotal + (isDelivery ? DELIVERY_FEE : 0);
+            const invalidMeds = meds.filter(m => getMedicineValidation(m).status !== 'valid');
+            const hasInvalidItems = invalidMeds.length > 0;
 
             return (
               <div key={rx.id} className={`bg-white rounded-xl shadow-sm border-l-4 p-5 hover:shadow-md transition-shadow ${approved ? 'border-emerald-400' : 'border-gray-200'}`}>
@@ -284,59 +400,68 @@ export default function Orders() {
 
                     {/* Medications list with quantity × price */}
                     {meds.length > 0 ? (
-                      <div className="mb-3">
-                        <p className="text-xs text-gray-400 font-medium mb-1.5">💊 Medications ({meds.length})</p>
-                        <div className="space-y-1">
-                          {meds.map((med, i) => {
-                            const qty      = med.quantity || 1;
-                            const unitPrice = med.price   || 0;
-                            const lineTotal = qty * unitPrice;
-                            return (
-                              <div key={i} className="flex items-center gap-2 bg-blue-50 border border-blue-100 rounded-lg px-3 py-1.5">
-                                <span className="w-5 h-5 bg-blue-600 text-white text-[10px] font-black rounded-full flex items-center justify-center flex-shrink-0">{i+1}</span>
-                                <span className="font-semibold text-gray-800 text-sm flex-1">{med.name}</span>
-                                {med.dosage && <span className="text-xs text-gray-400">{med.dosage}</span>}
-                                {/* Quantity × unit price */}
-                                {unitPrice > 0 && (
-                                  <span className="text-xs text-gray-400">
-                                    {qty} × {unitPrice.toFixed(2)}
-                                  </span>
-                                )}
-                                {lineTotal > 0 && (
-                                  <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-lg">
-                                    {lineTotal.toFixed(2)} EGP
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                        {/* Order total with delivery fee breakdown */}
-                        {(() => {
-                          return orderTotal > 0 ? (
-                            <div className="mt-2 space-y-1">
-                              {medsTotal > 0 && (
-                                <div className="flex justify-end items-center gap-2 text-xs text-gray-400">
-                                  <span>Medicines:</span>
-                                  <span className="font-semibold text-gray-600">{medsTotal.toFixed(2)} EGP</span>
+                      <>
+                        <div className="mb-3">
+                          <p className="text-xs text-gray-400 font-medium mb-1.5">💊 Medications ({meds.length})</p>
+                          <div className="space-y-1">
+                            {meds.map((med, i) => {
+                              const qty        = getMedicineQuantity(med);
+                              const unitPrice  = med.price || 0;
+                              const lineTotal  = qty * unitPrice;
+                              const validation = getMedicineValidation(med);
+                              const isValid    = validation.status === 'valid';
+                              return (
+                                <div key={i} className={`flex items-center gap-2 rounded-lg px-3 py-1.5 ${isValid ? 'bg-blue-50 border border-blue-100' : 'bg-red-50 border border-red-200'}`}>
+                                  <span className={`w-5 h-5 ${isValid ? 'bg-blue-600 text-white' : 'bg-red-600 text-white'} text-[10px] font-black rounded-full flex items-center justify-center flex-shrink-0`}>{i+1}</span>
+                                  <div className="flex-1 min-w-0">
+                                    <p className={`font-semibold text-sm ${isValid ? 'text-gray-800' : 'text-red-700'}`}>{med.name}</p>
+                                    {med.dosage && <p className="text-[11px] text-gray-400">{med.dosage}</p>}
+                                  </div>
+                                  <div className="text-right text-xs">
+                                    {unitPrice > 0 && (
+                                      <div className="text-gray-400">{qty} × {unitPrice.toFixed(2)}</div>
+                                    )}
+                                    <div className={`${isValid ? 'text-emerald-600' : 'text-red-600'} font-semibold`}>{validation.label}</div>
+                                  </div>
+                                  {lineTotal > 0 && (
+                                    <span className={`text-xs font-bold ${isValid ? 'text-emerald-600 bg-emerald-50' : 'text-red-700 bg-red-100'} px-2 py-0.5 rounded-lg`}> {lineTotal.toFixed(2)} EGP </span>
+                                  )}
                                 </div>
-                              )}
-                              {isDelivery && (
-                                <div className="flex justify-end items-center gap-2 text-xs text-gray-400">
-                                  <span>Delivery fee:</span>
-                                  <span className="font-semibold text-blue-600">{DELIVERY_FEE.toFixed(2)} EGP</span>
-                                </div>
-                              )}
-                              <div className="flex justify-end items-center gap-2">
-                                <span className="text-xs text-gray-400">Total:</span>
-                                <span className="bg-emerald-600 text-white text-xs font-black px-3 py-1 rounded-lg">
-                                  {orderTotal.toFixed(2)} EGP
-                                </span>
-                              </div>
+                              );
+                            })}
+                          </div>
+                          {/* Order total with delivery fee breakdown */}
+                          {medsTotal > 0 && (
+                            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-gray-600">
+                              <span className="font-semibold">Items total:</span>
+                              <span className="text-purple-700 font-black">{medsTotal.toFixed(2)} EGP</span>
                             </div>
-                          ) : null;
-                        })()}
-                      </div>
+                          )}
+                          {(() => {
+                            return orderTotal > 0 ? (
+                              <div className="mt-2 space-y-1">
+                                {isDelivery && (
+                                  <div className="flex justify-end items-center gap-2 text-xs text-gray-400">
+                                    <span>Delivery fee:</span>
+                                    <span className="font-semibold text-blue-600">{DELIVERY_FEE.toFixed(2)} EGP</span>
+                                  </div>
+                                )}
+                                <div className="flex justify-end items-center gap-2">
+                                  <span className="text-xs text-gray-400">Order total:</span>
+                                  <span className="bg-emerald-600 text-white text-xs font-black px-3 py-1 rounded-lg">
+                                    {orderTotal.toFixed(2)} EGP
+                                  </span>
+                                </div>
+                              </div>
+                            ) : null;
+                          })()}
+                        </div>
+                        {hasInvalidItems && (
+                          <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-800">
+                            ⚠ Some items are unavailable, expired, or have insufficient stock. Substitute or restock before dispensing.
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <p className="font-semibold text-gray-800 mb-3">💊 {rx.medicationName || 'Unknown Medication'}</p>
                     )}
@@ -427,11 +552,17 @@ export default function Orders() {
             {/* Original medications */}
             <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-xl flex-shrink-0">
               <p className="text-xs font-black text-red-600 uppercase mb-1">Original Prescription</p>
-              {(selectedRx?.medications || []).map((m, i) => (
-                <p key={i} className="text-sm font-semibold text-gray-800">
-                  • {m.name}{m.dosage && <span className="text-gray-400 font-normal ml-1">— {m.dosage}</span>}
-                </p>
-              ))}
+              {(selectedRx?.medications || []).map((m, i) => {
+                const validation = getMedicineValidation(m);
+                return (
+                  <p key={i} className={`text-sm font-semibold ${validation.status === 'valid' ? 'text-gray-800' : 'text-red-700'}`}>
+                    • {m.name}{m.dosage && <span className="text-gray-400 font-normal ml-1">— {m.dosage}</span>}
+                    <span className={`ml-2 text-xs font-semibold ${validation.status === 'valid' ? 'text-emerald-600' : 'text-red-600'}`}>
+                      {validation.label}
+                    </span>
+                  </p>
+                );
+              })}
               {!selectedRx?.medications?.length && (
                 <p className="text-sm font-semibold text-gray-800">• {selectedRx?.medicationName}</p>
               )}
@@ -493,21 +624,25 @@ export default function Orders() {
                     )}
                   </div>
                 ))
-              ) : null}
+              ) : (
+                <div className="text-xs text-gray-500 italic py-3 px-2 border border-dashed border-gray-200 rounded-xl">
+                  No in-stock substitutes found for unavailable items. Search manually below.
+                </div>
+              )}
 
               {/* Free-text search */}
               <div>
-                <p className="text-xs font-black text-gray-500 uppercase mb-2">Or search manually</p>
+                <p className="text-xs font-black text-gray-500 uppercase mb-2">Or search inventory manually</p>
                 <div className="relative mb-2">
                   <input
                     type="text"
                     value={substituteMedicine}
                     onChange={e => { setSubstituteMedicine(e.target.value); setSelectedSuggestion(null); }}
-                    placeholder="Type medicine name…"
+                    placeholder="Search medicine name in inventory…"
                     className="w-full px-4 py-3 border-2 border-gray-200 focus:border-blue-500 rounded-xl outline-none font-semibold text-gray-800 text-sm"
                   />
                 </div>
-                {suggestions.length > 0 && (
+                {suggestions.length > 0 ? (
                   <div className="space-y-1">
                     {suggestions.map((s, i) => (
                       <button key={i}
@@ -532,6 +667,10 @@ export default function Orders() {
                       </button>
                     ))}
                   </div>
+                ) : substituteMedicine.length < 2 ? (
+                  <p className="text-xs text-gray-500">Type at least 2 characters to search inventory.</p>
+                ) : (
+                  <p className="text-xs text-gray-500">No inventory matches found for this search.</p>
                 )}
               </div>
             </div>

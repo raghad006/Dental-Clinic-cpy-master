@@ -103,7 +103,6 @@ export default function PrescriptionTab({ patient, setPatient }) {
   // Inventory warnings
   const [inventoryWarnings, setInventoryWarnings] = useState([]);
   const [inventoryResults, setInventoryResults]   = useState([]);
-  const [totalCost, setTotalCost]                 = useState(0);
   const [checkingInventory, setCheckingInventory] = useState(false);
 
   const hasCurrentMedicine = Boolean(
@@ -126,11 +125,10 @@ export default function PrescriptionTab({ patient, setPatient }) {
       });
       if (res.ok) {
         const data = await res.json();
-        // New format: { results, warnings, total_cost, unavailable }
+        // New format: { results, warnings, unavailable }
         // Fall back to old format { warnings: [] } for safety
         setInventoryWarnings(data.warnings || data || []);
         setInventoryResults(data.results || []);
-        setTotalCost(data.total_cost || 0);
       }
     } catch (_) {}
     finally { setCheckingInventory(false); }
@@ -334,14 +332,6 @@ export default function PrescriptionTab({ patient, setPatient }) {
                 {/* Inventory warnings */}
                 {checkingInventory && <p className="text-xs text-slate-400 flex items-center gap-1"><Loader2 size={11} className="animate-spin"/> Checking stock…</p>}
 
-                {/* Total cost estimate */}
-                {!checkingInventory && totalCost > 0 && (
-                  <div className="flex items-center justify-between p-3 bg-emerald-50 border border-emerald-200 rounded-2xl">
-                    <span className="text-xs font-black text-emerald-700 uppercase">Estimated Cost</span>
-                    <span className="text-sm font-black text-emerald-700">{totalCost.toFixed(2)} EGP</span>
-                  </div>
-                )}
-
                 {inventoryWarnings.map((w, i) => {
                   const isNotInStock = w.status === "not_in_stock";
                   const isOut        = w.status === "out_of_stock";
@@ -406,12 +396,6 @@ export default function PrescriptionTab({ patient, setPatient }) {
                         <span className="font-bold text-emerald-600">{r.price.toFixed(2)} EGP</span>
                       </div>
                     ))}
-                    {totalCost > 0 && (
-                      <div className="flex justify-between font-black text-emerald-700 border-t border-emerald-200 pt-1 mt-1">
-                        <span>Total</span>
-                        <span>{totalCost.toFixed(2)} EGP</span>
-                      </div>
-                    )}
                   </div>
                 )}
 
