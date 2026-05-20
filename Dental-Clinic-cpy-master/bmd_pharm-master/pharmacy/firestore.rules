@@ -1,0 +1,40 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Pharmacy collections ──────────────────────────────────────────────
+    // This app uses sessionStorage-based branch auth (no Firebase Auth).
+    // Allow full read/write access to all pharmacy collections.
+    // For production, replace with proper Firebase Auth rules.
+
+    match /inventory/{docId} {
+      allow read, write: if true;
+    }
+
+    match /orders/{docId} {
+      allow read, write: if true;
+    }
+
+    match /suppliers/{docId} {
+      allow read, write: if true;
+    }
+
+    match /clinics/{docId} {
+      allow read, write: if true;
+    }
+
+    match /patients/{docId} {
+      allow read, write: if true;
+    }
+
+    match /incoming_prescriptions/{docId} {
+      allow read, write: if true;
+    }
+
+    // ── Deny everything else ─────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

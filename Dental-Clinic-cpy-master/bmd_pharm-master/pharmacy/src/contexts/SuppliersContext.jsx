@@ -15,8 +15,6 @@ export const SuppliersProvider = ({ children }) => {
   const [suppliers, setSuppliers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [unsubscribeSuppliers, setUnsubscribeSuppliers] = useState(null);
-
   // Initialize suppliers data
   useEffect(() => {
     setLoading(true);

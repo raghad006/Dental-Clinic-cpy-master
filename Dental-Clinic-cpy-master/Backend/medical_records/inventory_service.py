@@ -1,30 +1,24 @@
 """
-Inventory validation service — fixed substitution mappings + inventory checks.
+Inventory validation service — SNOMED CT-based alternative suggestions.
 
-Substitution logic:
-  1. Look up the medicine in SUBSTITUTIONS map.
-  2. For each candidate, check StockItem/StockEntry: quantity > 0, not expired.
-  3. Return only in-stock, non-expired candidates.
+Rules:
+- Expired stock (expiry_date < today) is EXCLUDED from all lookups.
+- If all entries for a medicine are expired → treated as out_of_stock.
+- Alternatives are found via SNOMED CT code grouping (same active ingredient).
+- Total cost = sum of unit prices for available/low-stock items.
 
 Status levels:
-  available     — quantity > threshold
-  low_stock     — 0 < quantity <= threshold
-  out_of_stock  — quantity == 0
+  available     — valid (non-expired) quantity > threshold
+  low_stock     — 0 < valid quantity <= threshold
+  out_of_stock  — valid quantity == 0 (all expired or zero)
   not_in_stock  — not found in stock database at all
 """
-from datetime import date as _date
 
-# Fixed substitution map — key is the medicine name (case-insensitive match)
-SUBSTITUTIONS = {
-    "Amoxicillin":  ["Cefalexin", "Keflex"],
-    "Ibuprofen":    ["Advil"],
-    "Paracetamol":  ["Panadol"],
-    "Cetirizine":   ["Loratadine", "Fexofenadine", "Levocetirizine"],
-}
+from datetime import date as _date
 
 
 def _get_snomed_map():
-    """Import the canonical SNOMED map from services.py (used for SNOMED codes only)."""
+    """Import the canonical SNOMED map from services.py (single source of truth)."""
     from medical_records.services import SNOMED_MAP
     return SNOMED_MAP
 
@@ -42,106 +36,125 @@ def _snomed_code_for(medicine_name: str) -> str | None:
     return None
 
 
+def _medicines_with_same_snomed(snomed_code: str, exclude_name: str) -> list[str]:
+    """Return all medicine names sharing the same SNOMED code, excluding the original."""
+    snomed_map = _get_snomed_map()
+    exclude_lower = exclude_name.lower().strip()
+    return [
+        name for name, code in snomed_map.items()
+        if code == snomed_code and name.lower() != exclude_lower
+    ]
+
+
+def _valid_quantity(item) -> tuple[int, float, str]:
+    """
+    Return (valid_quantity, unit_price, unit) for a StockItem,
+    counting only non-expired entries.
+
+    An entry is expired if:
+      - item.has_expiry is True AND entry.expiry_date is set AND expiry_date < today
+    """
+    from stock.models import StockEntry
+    today = _date.today()
+    entries = StockEntry.objects.filter(item=item).order_by("-created_at")
+
+    total_valid_qty = 0
+    latest_price    = 0.0
+    latest_threshold = 10
+
+    for entry in entries:
+        # Skip expired entries
+        if item.has_expiry and entry.expiry_date and entry.expiry_date < today:
+            continue
+        total_valid_qty  += entry.quantity
+        latest_price      = float(entry.price) if entry.price else 0.0
+        latest_threshold  = entry.low_stock_threshold or 10
+
+    return total_valid_qty, latest_price, latest_threshold
+
+
 def _lookup_stock(medicine_name: str) -> dict:
     """
-    Look up a medicine in the clinic stock database.
-    Returns: { found, quantity, threshold, price, unit, item_name, expiry_date }
+    Look up a medicine in the clinic stock database (expiry-aware).
+    Returns: { found, quantity, threshold, price, unit, item_name }
     """
-    from stock.models import StockItem, StockEntry
+    from stock.models import StockItem
     try:
         item = StockItem.objects.filter(
             name__icontains=medicine_name,
             category="Medications",
         ).first()
+
         if not item:
             return {"found": False}
-        entry = StockEntry.objects.filter(item=item).order_by("-created_at").first()
-        if not entry:
-            return {
-                "found": True, "quantity": 0, "threshold": 10,
-                "price": 0.0, "unit": item.unit, "item_name": item.name,
-                "expiry_date": None,
-            }
+
+        qty, price, threshold = _valid_quantity(item)
+
         return {
-            "found":       True,
-            "quantity":    entry.quantity,
-            "threshold":   entry.low_stock_threshold or 10,
-            "price":       float(entry.price) if entry.price else 0.0,
-            "unit":        item.unit,
-            "item_name":   item.name,
-            "expiry_date": entry.expiry_date,
+            "found":     True,
+            "quantity":  qty,
+            "threshold": threshold,
+            "price":     price,
+            "unit":      item.unit,
+            "item_name": item.name,
         }
     except Exception:
         return {"found": False}
 
 
-def _is_expired(expiry_date) -> bool:
-    """Return True if expiry_date is in the past."""
-    if not expiry_date:
-        return False
-    today = _date.today()
-    if hasattr(expiry_date, 'date'):
-        expiry_date = expiry_date.date()
-    return expiry_date < today
-
-
-def _get_substitutes_for(medicine_name: str) -> list[dict]:
+def _find_snomed_alternatives(snomed_code: str, original_name: str) -> list[dict]:
     """
-    Return in-stock, non-expired substitutes for a medicine using the fixed map.
-    Each result: { name, stock, unit, price, snomed_code }
+    Find in-stock (non-expired) alternatives using SNOMED CT grouping.
+    Returns list of { name, snomed_code, stock, unit, price, relationship }.
     """
-    name_lower = medicine_name.lower().strip()
-    candidates = []
-    for key, subs in SUBSTITUTIONS.items():
-        if key.lower() == name_lower:
-            candidates = subs
-            break
+    candidates  = _medicines_with_same_snomed(snomed_code, original_name)
+    results     = []
+    seen_items  = set()
 
-    results = []
-    seen = set()
     for candidate in candidates:
         stock = _lookup_stock(candidate)
-        if not stock["found"]:
+        if not stock["found"] or stock["quantity"] == 0:
             continue
-        if stock["quantity"] <= 0:
-            continue
-        if _is_expired(stock.get("expiry_date")):
-            continue
+
         item_key = stock.get("item_name", candidate).lower()
-        if item_key in seen:
+        if item_key in seen_items:
             continue
-        seen.add(item_key)
+        seen_items.add(item_key)
+
         results.append({
-            "name":        stock.get("item_name", candidate),
-            "stock":       stock["quantity"],
-            "unit":        stock["unit"],
-            "price":       stock["price"],
-            "snomed_code": _snomed_code_for(candidate),
+            "name":         stock.get("item_name", candidate),
+            "snomed_code":  snomed_code,
+            "stock":        stock["quantity"],
+            "unit":         stock["unit"],
+            "price":        stock["price"],
+            "relationship": "same_active_ingredient",
         })
-    return results
 
-
-# Keep _find_snomed_alternatives as a thin wrapper for backward compat
-def _find_snomed_alternatives(snomed_code: str, original_name: str) -> list[dict]:
-    """Backward-compat: returns substitutes using the fixed map."""
-    return _get_substitutes_for(original_name)
+    results.sort(key=lambda x: (-int(x["price"] > 0), -x["stock"]))
+    return results[:5]
 
 
 def check_prescription_inventory(items: list[dict]) -> dict:
     """
-    Check inventory for a list of prescription items.
+    Check inventory for a list of prescription items (expiry-aware, SNOMED-based).
+
+    Args:
+        items: list of dicts with at least a 'medicine' key
 
     Returns:
         {
-            "results":    [ { medicine, status, stock, threshold, price, unit, substitutes } ],
-            "warnings":   [ ...items needing attention ],
-            "total_cost": float,
-            "unavailable": [str],
+            "results":    [ { medicine, snomed_code, status, stock, threshold,
+                              price, unit, alternatives, expired } ],
+            "warnings":   [...],          # items needing attention
+            "total_cost": float,          # sum of unit prices for available items
+            "unavailable": [str],         # names with no valid stock
         }
     """
-    results     = []
-    warnings    = []
-    total_cost  = 0.0
+    from stock.models import StockItem, StockEntry
+    today      = _date.today()
+    results    = []
+    warnings   = []
+    total_cost = 0.0
     unavailable = []
 
     for item in items:
@@ -152,17 +165,35 @@ def check_prescription_inventory(items: list[dict]) -> dict:
         snomed_code = _snomed_code_for(medicine_name)
         stock       = _lookup_stock(medicine_name)
 
+        # Check if medicine exists but all stock is expired
+        expired_only = False
         if not stock["found"]:
-            substitutes = _get_substitutes_for(medicine_name)
+            # Double-check: maybe it exists but all entries are expired
+            db_item = StockItem.objects.filter(
+                name__icontains=medicine_name, category="Medications"
+            ).first()
+            if db_item and db_item.has_expiry:
+                all_entries = StockEntry.objects.filter(item=db_item)
+                if all_entries.exists() and all(
+                    e.expiry_date and e.expiry_date < today
+                    for e in all_entries if e.expiry_date
+                ):
+                    expired_only = True
+                    stock = {"found": True, "quantity": 0, "threshold": 10,
+                             "price": 0.0, "unit": db_item.unit, "item_name": db_item.name}
+
+        if not stock["found"]:
+            alternatives = _find_snomed_alternatives(snomed_code, medicine_name) if snomed_code else []
             entry = {
-                "medicine":    medicine_name,
-                "snomed_code": snomed_code,
-                "status":      "not_in_stock",
-                "stock":       None,
-                "threshold":   None,
-                "price":       0.0,
-                "unit":        "",
-                "substitutes": substitutes,
+                "medicine":     medicine_name,
+                "snomed_code":  snomed_code,
+                "status":       "not_in_stock",
+                "stock":        None,
+                "threshold":    None,
+                "price":        0.0,
+                "unit":         "",
+                "alternatives": alternatives,
+                "expired":      False,
             }
             results.append(entry)
             warnings.append(entry)
@@ -172,31 +203,31 @@ def check_prescription_inventory(items: list[dict]) -> dict:
         qty       = stock["quantity"]
         threshold = stock["threshold"]
         price     = stock["price"]
-        expired   = _is_expired(stock.get("expiry_date"))
 
-        if expired or qty == 0:
+        if qty == 0:
             status = "out_of_stock"
         elif qty <= threshold:
             status = "low_stock"
         else:
             status = "available"
 
-        substitutes = []
-        if status in ("out_of_stock", "not_in_stock"):
-            substitutes = _get_substitutes_for(medicine_name)
+        alternatives = []
+        if status in ("out_of_stock", "not_in_stock") and snomed_code:
+            alternatives = _find_snomed_alternatives(snomed_code, medicine_name)
 
         if status in ("available", "low_stock") and price > 0:
             total_cost += price
 
         entry = {
-            "medicine":    medicine_name,
-            "snomed_code": snomed_code,
-            "status":      status,
-            "stock":       qty,
-            "threshold":   threshold,
-            "price":       price,
-            "unit":        stock.get("unit", ""),
-            "substitutes": substitutes,
+            "medicine":     medicine_name,
+            "snomed_code":  snomed_code,
+            "status":       status,
+            "stock":        qty,
+            "threshold":    threshold,
+            "price":        price,
+            "unit":         stock.get("unit", ""),
+            "alternatives": alternatives,
+            "expired":      expired_only,
         }
         results.append(entry)
         if status != "available":
@@ -208,4 +239,3 @@ def check_prescription_inventory(items: list[dict]) -> dict:
         "total_cost":  round(total_cost, 2),
         "unavailable": unavailable,
     }
-

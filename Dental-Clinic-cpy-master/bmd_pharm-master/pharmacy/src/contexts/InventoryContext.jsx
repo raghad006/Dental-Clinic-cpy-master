@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { inventoryService, initializeCollections } from '../services/firebaseServices';
+import { inventoryService } from '../services/firebaseServices';
 
 // Initial inventory data (for seeding Firebase if empty)
 const initialInventory = [
@@ -95,49 +95,36 @@ export const InventoryProvider = ({ children }) => {
   const [error, setError] = useState(null);
   
 
-  // Initialize Firebase data
+  // Initialize Firebase data — single onSnapshot listener is the source of truth.
+  // On first load it also seeds the collection if it is empty.
   useEffect(() => {
-    let unsubscribe = null;
-    const initializeData = async () => {
-      try {
-        setLoading(true);
-        setError(null);
+    setLoading(true);
+    setError(null);
 
-        // Initialize collections and check if they have data
-        const counts = await initializeCollections();
-
-        // If inventory is empty, seed with initial data
-        if (counts.inventoryCount === 0) {
+    // The listener fires immediately with the current snapshot, so we don't
+    // need a separate getAll() call — that was causing a stale-state race.
+    const unsubscribe = inventoryService.subscribeToInventory(async (updatedInventory) => {
+      // Seed once if Firestore collection is empty
+      if (updatedInventory.length === 0) {
+        try {
           console.log('Seeding Firebase with initial inventory data...');
           for (const item of initialInventory) {
             await inventoryService.create(item);
           }
+          // The listener will fire again automatically after seeding
+        } catch (seedErr) {
+          console.error('Error seeding inventory:', seedErr);
+          setError(seedErr.message);
+          setLoading(false);
         }
-
-        // Load inventory data
-        const inventoryData = await inventoryService.getAll();
-        setInventory(inventoryData);
-
-        // Set up real-time listener
-        // keep unsubscribe in closure to avoid listing it as effect dependency
-        unsubscribe = inventoryService.subscribeToInventory((updatedInventory) => {
-          setInventory(updatedInventory);
-        });
-
-      } catch (err) {
-        console.error('Error initializing inventory:', err);
-        setError(err.message);
-      } finally {
-        setLoading(false);
+        return; // wait for the next snapshot after seeding
       }
-    };
 
-    initializeData();
+      setInventory(updatedInventory);
+      setLoading(false);
+    });
 
-    // Cleanup listener on unmount
-    return () => {
-      if (typeof unsubscribe === 'function') unsubscribe();
-    };
+    return () => unsubscribe();
   }, []);
 
   const normalizeName = (value) => String(value || '').trim().toLowerCase();

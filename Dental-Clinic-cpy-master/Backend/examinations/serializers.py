@@ -8,7 +8,12 @@ class DentalExaminationSerializer(serializers.ModelSerializer):  # Changed name
     
     patient_name = serializers.CharField(source='patient.name', read_only=True)
     patient_display = serializers.CharField(source='patient.patient_id', read_only=True)
-    doctor_name = serializers.CharField(source='doctor.full_display_name', read_only=True)
+    doctor_name = serializers.SerializerMethodField()
+
+    def get_doctor_name(self, obj):
+        if obj.doctor:
+            return obj.doctor.full_display_name
+        return None
     
     class Meta:
         model = DentalExamination  # Changed model
@@ -85,7 +90,12 @@ class DentalExaminationSerializer(serializers.ModelSerializer):  # Changed name
 class DentalExaminationListSerializer(serializers.ModelSerializer):  # Changed name
     patient_name = serializers.CharField(source='patient.name')
     patient_id = serializers.CharField(source='patient.patient_id')
-    doctor_name = serializers.CharField(source='doctor.full_display_name')
+    doctor_name = serializers.SerializerMethodField()
+
+    def get_doctor_name(self, obj):
+        if obj.doctor:
+            return obj.doctor.full_display_name
+        return None
     
     class Meta:
         model = DentalExamination  # Changed model

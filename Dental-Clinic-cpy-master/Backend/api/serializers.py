@@ -1,12 +1,12 @@
 # api/serializers.py
-from rest_framework import serializers , generics
+from rest_framework import serializers
 from django.contrib.auth.hashers import check_password, make_password
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.utils import timezone
 from datetime import datetime
 from .models import ClinicUser, Patient, ClinicPatient, Appointment
-from medical_records.models import Examination, Prescription, PrescriptionItem
+from medical_records.models import Examination, Prescription, PrescriptionItem, ToothExamination
 
 class ClinicUserRegisterSerializer(serializers.ModelSerializer):
     first_name = serializers.CharField()
@@ -333,6 +333,7 @@ class PrescriptionNestedSerializer(serializers.ModelSerializer):
             'approval_status',
             'approved_at',
             'selected_pharmacy',
+            'delivery_address',
             'whatsapp_sent',
         ]
 
@@ -347,28 +348,28 @@ class PrescriptionNestedSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         from medical_records.models import PrescriptionHistory, PrescriptionItem
-    
-    # --- STEP 1: CAPTURE THE OLD DATA ---
-    # We take the current notes and items BEFORE they change
+
+        # --- STEP 1: CAPTURE THE OLD DATA ---
+        # We take the current notes and items BEFORE they change
         old_notes = instance.notes
         old_items_list = list(instance.items.values('medicine', 'dosage', 'frequency', 'notes'))
 
-    # Create the history record
+        # Create the history record
         PrescriptionHistory.objects.create(
-        prescription=instance,
-        notes=old_notes,           # Save the old notes here
-        previous_data=old_items_list # Save the old medicines list here
-    )
+            prescription=instance,
+            notes=old_notes,
+            previous_data=old_items_list
+        )
 
-    # --- STEP 2: UPDATE WITH NEW DATA ---
+        # --- STEP 2: UPDATE WITH NEW DATA ---
         new_items_data = validated_data.pop('items', None)
-    
-    # Update the main Prescription fields (including the NEW notes)
+
+        # Update the main Prescription fields (including the NEW notes)
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
 
-    # Update the Medicines (items)
+        # Update the Medicines (items)
         if new_items_data is not None:
             instance.items.all().delete()
             for item_data in new_items_data:
@@ -420,21 +421,15 @@ class ClinicPatientMedicalRecordSerializer(serializers.ModelSerializer):
         last_appointment = obj.appointments.order_by("-date").first()
         return last_appointment.date if last_appointment else None
 
-class PrescriptionDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Prescription.objects.all()
-    serializer_class = PrescriptionNestedSerializer
-
-# api/serializers.py
-from rest_framework import serializers
-from medical_records.models import Examination, ToothExamination
 
 class ToothExaminationSerializer(serializers.ModelSerializer):
     class Meta:
         model = ToothExamination
-        fields = "__all__"  # or list the fields you need for frontend
+        fields = "__all__"
+
 
 class ExaminationSerializer(serializers.ModelSerializer):
-    teeth = ToothExaminationSerializer(many=True)
+    teeth = ToothExaminationSerializer(many=True, read_only=True)
 
     class Meta:
         model = Examination
@@ -449,15 +444,12 @@ class ExaminationSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         teeth_data = validated_data.pop("teeth", [])
-        # Update examination fields
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
-
-        # Update or create teeth
         for tooth_data in teeth_data:
             tooth_number = tooth_data.get("tooth_number")
-            tooth_instance, created = ToothExamination.objects.update_or_create(
+            ToothExamination.objects.update_or_create(
                 examination=instance,
                 tooth_number=tooth_number,
                 defaults=tooth_data

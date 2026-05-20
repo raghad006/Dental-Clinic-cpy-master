@@ -120,31 +120,6 @@ class DentalExaminationViewSet(viewsets.ModelViewSet):
 
         return Response({"message": "Saved successfully"}, status=200)
 
-    def save_chart(self, request, pk=None):
-        """Save the dental chart data"""
-        examination = self.get_object()
-        serializer = UpdateChartDataSerializer(data=request.data)
-        
-        if serializer.is_valid():
-            teeth_data = serializer.validated_data['teeth_data']
-            arch_treatments = serializer.validated_data.get('arch_treatments', {})
-            
-            # Update examination data
-            examination.chart_data = {
-                'teeth': teeth_data,
-                'selectedTooth': examination.chart_data.get('selectedTooth', 11),
-                'activeTab': examination.chart_data.get('activeTab', 'measurements')
-            }
-            examination.arch_treatments = arch_treatments
-            examination.save()
-            
-            return Response({
-                'message': 'Chart data saved successfully',
-                'examination_id': examination.id
-            })
-        
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
     @action(detail=True, methods=['get'])
     def tooth_data(self, request, pk=None):
         """Get data for a specific tooth"""

@@ -39,10 +39,17 @@ export const OrdersProvider = ({ children }) => {
       setLoading(false);
     });
 
-    const unsubscribeIncoming = incomingPrescriptionService.subscribeToIncomingPrescriptions((updatedIncoming) => {
-      setIncomingOrders(updatedIncoming);
+    // Only subscribe to incoming prescriptions when a branch is selected
+    const branchId = sessionStorage.getItem('pharmacy_branch');
+    let unsubscribeIncoming = () => {};
+    if (branchId) {
+      unsubscribeIncoming = incomingPrescriptionService.subscribeToIncomingPrescriptions((updatedIncoming) => {
+        setIncomingOrders(updatedIncoming);
+        setLoading(false);
+      });
+    } else {
       setLoading(false);
-    });
+    }
 
     return () => {
       unsubscribeOrders();

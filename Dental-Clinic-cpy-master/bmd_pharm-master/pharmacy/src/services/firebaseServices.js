@@ -9,8 +9,6 @@ import {
   deleteDoc,
   query,
   where,
-  orderBy,
-  
   onSnapshot,
   Timestamp
 } from 'firebase/firestore';
@@ -215,16 +213,23 @@ export const inventoryService = {
 
   // Real-time listener for inventory changes
   subscribeToInventory(callback) {
-    return onSnapshot(collection(db, COLLECTIONS.INVENTORY), (querySnapshot) => {
-      const items = querySnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        expiryDate: doc.data().expiryDate?.toDate?.() || doc.data().expiryDate,
-        createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
-        updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
-      }));
-      callback(items);
-    });
+    return onSnapshot(
+      collection(db, COLLECTIONS.INVENTORY),
+      (querySnapshot) => {
+        const items = querySnapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          expiryDate: doc.data().expiryDate?.toDate?.() || doc.data().expiryDate,
+          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
+          updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
+        }));
+        callback(items);
+      },
+      (err) => {
+        console.error('Inventory listener error:', err);
+        callback([]);
+      }
+    );
   }
 };
 
@@ -234,15 +239,19 @@ export const ordersService = {
   // Get all orders
   async getAll() {
     try {
-      const querySnapshot = await getDocs(
-        query(collection(db, COLLECTIONS.ORDERS), orderBy('createdAt', 'desc'))
-      );
-      return querySnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
-        updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
-      }));
+      const querySnapshot = await getDocs(collection(db, COLLECTIONS.ORDERS));
+      return querySnapshot.docs
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
+          updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
+        }))
+        .sort((a, b) => {
+          const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : 0;
+          const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : 0;
+          return tb - ta;
+        });
     } catch (error) {
       console.error('Error getting orders:', error);
       throw error;
@@ -312,37 +321,50 @@ export const ordersService = {
     }
   },
 
-  // Get orders by status
+  // Get orders by status — filters client-side to avoid composite index requirement
   async getByStatus(status) {
     try {
-      const querySnapshot = await getDocs(
-        query(collection(db, COLLECTIONS.ORDERS),
-        where('status', '==', status),
-        orderBy('createdAt', 'desc'))
-      );
-      return querySnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt
-      }));
+      const querySnapshot = await getDocs(collection(db, COLLECTIONS.ORDERS));
+      return querySnapshot.docs
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt
+        }))
+        .filter(doc => doc.status === status)
+        .sort((a, b) => {
+          const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : 0;
+          const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : 0;
+          return tb - ta;
+        });
     } catch (error) {
       console.error('Error getting orders by status:', error);
       throw error;
     }
   },
 
-  // Real-time listener for orders
+  // Real-time listener for orders — sorts client-side to avoid needing a composite index
   subscribeToOrders(callback) {
     return onSnapshot(
-      query(collection(db, COLLECTIONS.ORDERS), orderBy('createdAt', 'desc')),
+      collection(db, COLLECTIONS.ORDERS),
       (querySnapshot) => {
-        const orders = querySnapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data(),
-          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
-          updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
-        }));
+        const orders = querySnapshot.docs
+          .map(doc => ({
+            id: doc.id,
+            ...doc.data(),
+            createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
+            updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
+          }))
+          .sort((a, b) => {
+            const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : 0;
+            const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : 0;
+            return tb - ta;
+          });
         callback(orders);
+      },
+      (err) => {
+        console.error('Orders listener error:', err);
+        callback([]);
       }
     );
   }
@@ -372,7 +394,9 @@ export const incomingPrescriptionService = {
   },
 
   subscribeToIncomingPrescriptions(callback) {
-    const incomingQuery = query(collection(db, 'incoming_prescriptions'), orderBy('createdAt', 'desc'));
+    // No orderBy — avoids requiring a composite Firestore index.
+    // Sort client-side instead.
+    const incomingQuery = collection(db, 'incoming_prescriptions');
 
     const normalizeItem = (item) => {
       const raw = item?.mapValue?.fields || item || {};
@@ -416,50 +440,56 @@ export const incomingPrescriptionService = {
     };
 
     return onSnapshot(incomingQuery, (querySnapshot) => {
-      const incomingOrders = querySnapshot.docs.map(doc => {
-        const data = doc.data();
-        const createdAt = parseDateValue(data.createdAt);
-        const timestamp = parseDateValue(data.timestamp);
-        const dateObj = timestamp || createdAt;
-        const rawItems = Array.isArray(data.items) ? data.items : [];
+      const incomingOrders = querySnapshot.docs
+        .map(doc => {
+          const data = doc.data();
+          const createdAt = parseDateValue(data.createdAt);
+          const timestamp = parseDateValue(data.timestamp);
+          const dateObj = timestamp || createdAt;
+          const rawItems = Array.isArray(data.items) ? data.items : [];
 
-        const items = rawItems.map(normalizeItem);
-        const rawStatus = data.pharmacyStatus?.stringValue || data.pharmacyStatus || 'pending';
-        const status = rawStatus === 'pending' || rawStatus === 'received'
-          ? 'Pending'
-          : rawStatus === 'preparing'
-          ? 'Processing'
-          : rawStatus === 'dispensed'
-          ? 'Completed'
-          : rawStatus === 'rejected'
-          ? 'Cancelled'
-          : 'Pending';
-        const medicationName = data.medicationName?.stringValue || data.medicationName || 'Medication';
-        const dosageInstruction = data.dosageInstruction?.stringValue || data.dosageInstruction || '';
-        const prescriber = data.prescriber?.stringValue || data.prescriber || '';
+          const items = rawItems.map(normalizeItem);
+          const rawStatus = data.pharmacyStatus?.stringValue || data.pharmacyStatus || 'pending';
+          const status = rawStatus === 'pending' || rawStatus === 'received'
+            ? 'Pending'
+            : rawStatus === 'preparing'
+            ? 'Processing'
+            : rawStatus === 'dispensed'
+            ? 'Completed'
+            : rawStatus === 'rejected'
+            ? 'Cancelled'
+            : 'Pending';
+          const medicationName = data.medicationName?.stringValue || data.medicationName || 'Medication';
+          const dosageInstruction = data.dosageInstruction?.stringValue || data.dosageInstruction || '';
+          const prescriber = data.prescriber?.stringValue || data.prescriber || '';
 
-        return {
-          id: doc.id,
-          prescriptionId: data.prescriptionId?.stringValue || data.prescriptionId || doc.id,
-          date: dateObj.toLocaleDateString(),
-          time: dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          patientName: resolvePatientName(data),
-          items: items.length ? items : [{ name: medicationName, dosage: dosageInstruction }],
-          medicationName,
-          dosageInstruction,
-          prescriber,
-          pharmacyStatus: rawStatus,
-          total: 0,
-          status,
-          paymentMethod: data.paymentMethod?.stringValue || data.payment?.stringValue || 'N/A',
-          pharmacist: prescriber,
-          createdAt: dateObj,
-          updatedAt: dateObj,
-          isIncomingPrescription: true
-        };
-      });
+          return {
+            id: doc.id,
+            prescriptionId: data.prescriptionId?.stringValue || data.prescriptionId || doc.id,
+            date: dateObj.toLocaleDateString(),
+            time: dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            patientName: resolvePatientName(data),
+            items: items.length ? items : [{ name: medicationName, dosage: dosageInstruction }],
+            medicationName,
+            dosageInstruction,
+            prescriber,
+            pharmacyStatus: rawStatus,
+            total: 0,
+            status,
+            paymentMethod: data.paymentMethod?.stringValue || data.payment?.stringValue || 'N/A',
+            pharmacist: prescriber,
+            createdAt: dateObj,
+            updatedAt: dateObj,
+            isIncomingPrescription: true
+          };
+        })
+        // Sort newest-first client-side (no Firestore index needed)
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
       callback(incomingOrders);
+    }, (err) => {
+      console.error('Incoming prescriptions listener error:', err);
+      callback([]);
     });
   }
 };
@@ -548,15 +578,22 @@ export const suppliersService = {
 
   // Real-time listener for suppliers
   subscribeToSuppliers(callback) {
-    return onSnapshot(collection(db, COLLECTIONS.SUPPLIERS), (querySnapshot) => {
-      const suppliers = querySnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
-        updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
-      }));
-      callback(suppliers);
-    });
+    return onSnapshot(
+      collection(db, COLLECTIONS.SUPPLIERS),
+      (querySnapshot) => {
+        const suppliers = querySnapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
+          updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
+        }));
+        callback(suppliers);
+      },
+      (err) => {
+        console.error('Suppliers listener error:', err);
+        callback([]);
+      }
+    );
   }
 };
 
@@ -644,15 +681,22 @@ export const clinicsService = {
 
   // Real-time listener for clinics
   subscribeToClinics(callback) {
-    return onSnapshot(collection(db, COLLECTIONS.CLINICS), (querySnapshot) => {
-      const clinics = querySnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
-        updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
-      }));
-      callback(clinics);
-    });
+    return onSnapshot(
+      collection(db, COLLECTIONS.CLINICS),
+      (querySnapshot) => {
+        const clinics = querySnapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data().createdAt?.toDate?.() || doc.data().createdAt,
+          updatedAt: doc.data().updatedAt?.toDate?.() || doc.data().updatedAt
+        }));
+        callback(clinics);
+      },
+      (err) => {
+        console.error('Clinics listener error:', err);
+        callback([]);
+      }
+    );
   }
 };
 

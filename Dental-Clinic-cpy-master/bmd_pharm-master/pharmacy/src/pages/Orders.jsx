@@ -1,13 +1,8 @@
-// pages/Orders.jsx — Pharmacy prescription orders with multi-medicine substitution
-import React, { useState, useEffect, useMemo } from 'react';
-import { Search, Download, X, ChevronDown } from 'lucide-react';
+// pages/Orders.jsx — Clinic prescription orders (real-time from Firestore)
+import React, { useState, useEffect } from 'react';
+import { Search, Download } from 'lucide-react';
 import { db } from '../firebase';
-import {
-  collection, onSnapshot, updateDoc, doc,
-  serverTimestamp, query, orderBy,
-} from 'firebase/firestore';
-
-const API_BASE = 'http://127.0.0.1:8000/api';
+import { collection, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy } from 'firebase/firestore';
 
 const BRANCH_MAP = {
   pharmacy_october: { name: 'October Branch',      address: '6th of October City, Giza' },
@@ -34,287 +29,6 @@ const STATUS_CONFIG = {
   rejected:               { bg: 'bg-red-100',    text: 'text-red-800',    label: 'Rejected',               icon: '❌' },
 };
 
-// ── Substitute Modal ──────────────────────────────────────────────────────────
-// Shows original prescription, per-medicine substitute selection,
-// searchable manual entry, live price total.
-function SubstituteModal({ rx, onClose, onConfirm }) {
-  const meds = rx?.medications || (rx?.medicationName ? [{ name: rx.medicationName, dosage: '', price: 0 }] : []);
-
-  // perMedicine: [{ medicine, dosage, originalPrice, substitutes: [{name,stock,unit,price}] }]
-  const [perMedicine, setPerMedicine]   = useState([]);
-  const [loading, setLoading]           = useState(false);
-
-  // selections: { [originalName]: { name, price } | null }
-  const [selections, setSelections]     = useState({});
-
-  // manual search state: { [originalName]: { query, results, open } }
-  const [manualSearch, setManualSearch] = useState({});
-
-  // Fetch substitutes from backend
-  useEffect(() => {
-    if (!meds.length) return;
-    setLoading(true);
-    fetch(`${API_BASE}/prescriptions/alternatives/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ medicines: meds.map(m => m.name) }),
-    })
-      .then(r => r.ok ? r.json() : { per_medicine: [] })
-      .then(data => {
-        const pm = (data.per_medicine || []).map(entry => {
-          const orig = meds.find(m => m.name === entry.medicine) || {};
-          return {
-            medicine:      entry.medicine,
-            dosage:        orig.dosage || '',
-            originalPrice: orig.price || 0,
-            substitutes:   entry.substitutes || [],
-          };
-        });
-        setPerMedicine(pm);
-        // Pre-select first substitute for each medicine that has one
-        const init = {};
-        pm.forEach(({ medicine, substitutes }) => {
-          if (substitutes.length > 0) init[medicine] = { name: substitutes[0].name, price: substitutes[0].price };
-        });
-        setSelections(init);
-      })
-      .catch(() => setPerMedicine(meds.map(m => ({ medicine: m.name, dosage: m.dosage || '', originalPrice: m.price || 0, substitutes: [] }))))
-      .finally(() => setLoading(false));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rx?.id]);
-
-  // Search inventory for manual entry
-  const searchInventory = async (medicineName, q) => {
-    if (!q || q.length < 2) {
-      setManualSearch(prev => ({ ...prev, [medicineName]: { ...prev[medicineName], results: [], open: false } }));
-      return;
-    }
-    try {
-      const res = await fetch(`${API_BASE}/prescriptions/alternatives/`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ medicines: [q] }),
-      });
-      const data = res.ok ? await res.json() : { per_medicine: [] };
-      // Flatten all substitutes from the search result as candidates
-      const allSubs = (data.per_medicine || []).flatMap(e => e.substitutes || []);
-      // Also include the searched name itself if it came back as a medicine
-      const results = allSubs.length > 0 ? allSubs : [];
-      setManualSearch(prev => ({ ...prev, [medicineName]: { ...prev[medicineName], results, open: results.length > 0 } }));
-    } catch {
-      setManualSearch(prev => ({ ...prev, [medicineName]: { ...prev[medicineName], results: [], open: false } }));
-    }
-  };
-
-  const setManualQuery = (medicineName, q) => {
-    setManualSearch(prev => ({ ...prev, [medicineName]: { query: q, results: prev[medicineName]?.results || [], open: false } }));
-    searchInventory(medicineName, q);
-  };
-
-  const selectManualItem = (medicineName, item) => {
-    setSelections(prev => ({ ...prev, [medicineName]: { name: item.name, price: item.price } }));
-    setManualSearch(prev => ({ ...prev, [medicineName]: { query: item.name, results: [], open: false } }));
-  };
-
-  const clearSelection = (medicineName) => {
-    setSelections(prev => ({ ...prev, [medicineName]: null }));
-    setManualSearch(prev => ({ ...prev, [medicineName]: { query: '', results: [], open: false } }));
-  };
-
-  // Live total: sum of selected substitute prices (fall back to original price if no sub selected)
-  const liveTotal = useMemo(() => {
-    return perMedicine.reduce((sum, { medicine, originalPrice }) => {
-      const sel = selections[medicine];
-      return sum + (sel ? (sel.price || 0) : (originalPrice || 0));
-    }, 0);
-  }, [perMedicine, selections]);
-
-  const hasAnySelection = Object.values(selections).some(v => v && v.name);
-
-  const handleConfirm = () => {
-    if (!hasAnySelection) { alert('Select at least one substitute medicine'); return; }
-    const result = perMedicine
-      .filter(({ medicine }) => selections[medicine]?.name)
-      .map(({ medicine }) => ({ original: medicine, substitute: selections[medicine].name, price: selections[medicine].price || 0 }));
-    onConfirm(result);
-  };
-
-  return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl w-full max-w-lg shadow-2xl flex flex-col max-h-[92vh]">
-
-        {/* ── Header ── */}
-        <div className="px-6 py-5 border-b border-gray-100 flex-shrink-0">
-          <h2 className="text-lg font-bold text-gray-900">Suggest Substitution</h2>
-          <p className="text-xs text-gray-400 mt-0.5">Curated substitutes shown per medication</p>
-        </div>
-
-        <div className="overflow-y-auto flex-1 px-6 py-5 space-y-5">
-
-          {/* ── Original Prescription ── */}
-          <div className="bg-red-50 border border-red-200 rounded-xl p-4">
-            <p className="text-xs font-bold text-red-600 uppercase tracking-wide mb-2">Original Prescription</p>
-            {meds.map((m, i) => (
-              <div key={i} className="flex items-center gap-2 text-sm text-gray-700 py-0.5">
-                <span className="text-red-400">•</span>
-                <span className="font-semibold">{m.name}</span>
-                {m.dosage && <span className="text-gray-400">— {m.dosage}</span>}
-                {m.frequency && <span className="text-gray-400">— {m.frequency}</span>}
-              </div>
-            ))}
-          </div>
-
-          {loading ? (
-            <div className="flex items-center justify-center py-10">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-purple-600"/>
-              <span className="ml-3 text-sm text-gray-500">Loading substitutes…</span>
-            </div>
-          ) : (
-            perMedicine.map(({ medicine, dosage, substitutes }) => {
-              const sel = selections[medicine];
-              const ms  = manualSearch[medicine] || {};
-              return (
-                <div key={medicine} className="border border-gray-200 rounded-xl overflow-visible">
-                  {/* Medicine label */}
-                  <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-100">
-                    <p className="text-sm font-semibold text-gray-800">
-                      {medicine}{dosage ? <span className="text-gray-400 font-normal"> — {dosage}</span> : ''}
-                    </p>
-                    <p className="text-xs text-gray-400 mt-0.5">Which substitute should replace this medication?</p>
-                  </div>
-
-                  <div className="p-4 space-y-3">
-                    {/* Mapped substitute buttons */}
-                    {substitutes.length > 0 && (
-                      <div className="space-y-2">
-                        {substitutes.map(sub => {
-                          const isSelected = sel?.name === sub.name;
-                          return (
-                            <button
-                              key={sub.name}
-                              onClick={() => setSelections(prev => ({
-                                ...prev,
-                                [medicine]: isSelected ? null : { name: sub.name, price: sub.price },
-                              }))}
-                              className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border-2 text-sm font-semibold transition-all ${
-                                isSelected
-                                  ? 'border-purple-600 bg-purple-600 text-white'
-                                  : 'border-gray-200 bg-white text-gray-700 hover:border-purple-400 hover:bg-purple-50'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${isSelected ? 'bg-white' : 'bg-emerald-400'}`}/>
-                                <span className="truncate">{sub.name}</span>
-                                <span className={`text-xs font-normal ${isSelected ? 'text-purple-200' : 'text-gray-400'}`}>
-                                  in stock: {sub.stock} {sub.unit}
-                                </span>
-                              </div>
-                              <span className={`font-bold flex-shrink-0 ml-2 ${isSelected ? 'text-white' : 'text-purple-700'}`}>
-                                {sub.price > 0 ? `${sub.price.toFixed(2)} EGP` : '—'}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Selected label */}
-                    {sel && (
-                      <div className="flex items-center justify-between text-xs text-purple-700 font-semibold bg-purple-50 rounded-lg px-3 py-1.5">
-                        <span>Selected substitute: <strong>{sel.name}</strong> ({sel.price > 0 ? `${sel.price.toFixed(2)} EGP` : 'no price'})</span>
-                        <button onClick={() => clearSelection(medicine)} className="ml-2 text-purple-400 hover:text-purple-700">
-                          <X size={13}/>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Manual search */}
-                    <div className="pt-1">
-                      <p className="text-xs text-gray-400 font-medium mb-1.5">Or add manual entry</p>
-                      <div className="relative">
-                        <input
-                          type="text"
-                          value={ms.query || ''}
-                          onChange={e => setManualQuery(medicine, e.target.value)}
-                          placeholder="Medication name"
-                          className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:border-purple-400 pr-8"
-                        />
-                        <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"/>
-                        {ms.open && ms.results.length > 0 && (
-                          <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg overflow-hidden">
-                            {ms.results.map(item => (
-                              <button
-                                key={item.name}
-                                onClick={() => selectManualItem(medicine, item)}
-                                className="w-full flex items-center justify-between px-4 py-2.5 hover:bg-purple-50 text-sm text-left"
-                              >
-                                <div>
-                                  <span className="font-semibold text-gray-800">{item.name}</span>
-                                  <span className="text-xs text-gray-400 ml-2">in stock: {item.stock} {item.unit}</span>
-                                </div>
-                                <span className="text-purple-700 font-bold text-xs">
-                                  {item.price > 0 ? `${item.price.toFixed(2)} EGP` : '—'}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        {/* ── Price summary + actions ── */}
-        <div className="border-t border-gray-100 px-6 py-4 flex-shrink-0 space-y-3">
-          {/* Per-medicine price rows */}
-          <div className="space-y-1">
-            {perMedicine.map(({ medicine, originalPrice }) => {
-              const sel = selections[medicine];
-              const price = sel ? (sel.price || 0) : (originalPrice || 0);
-              return (
-                <div key={medicine} className="flex justify-between text-sm text-gray-600">
-                  <span>{sel ? sel.name : medicine}</span>
-                  <span className="font-medium">{price > 0 ? `${price.toFixed(2)} EGP` : '0.00 EGP'}</span>
-                </div>
-              );
-            })}
-          </div>
-          {/* Divider + total */}
-          <div className="border-t border-gray-200 pt-2 flex justify-between items-center">
-            <span className="text-sm text-gray-500">Medicines subtotal</span>
-            <span className="text-sm font-semibold text-gray-700">{liveTotal.toFixed(2)} EGP</span>
-          </div>
-          <div className="flex justify-between items-center">
-            <span className="text-base font-bold text-gray-900">Total</span>
-            <span className="text-base font-bold text-purple-700">{liveTotal.toFixed(2)} EGP</span>
-          </div>
-          {/* Buttons */}
-          <div className="flex gap-3 pt-1">
-            <button
-              onClick={onClose}
-              className="flex-1 px-4 py-2.5 bg-gray-100 text-gray-700 rounded-xl hover:bg-gray-200 font-semibold text-sm"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={handleConfirm}
-              disabled={!hasAnySelection || loading}
-              className="flex-1 px-4 py-2.5 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-200 disabled:text-gray-400 text-white rounded-xl font-bold text-sm transition-all"
-            >
-              Suggest Substitution
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ── Main Orders component ─────────────────────────────────────────────────────
 export default function Orders() {
   const branchId   = sessionStorage.getItem('pharmacy_branch')      || '';
   const branchName = sessionStorage.getItem('pharmacy_branch_name') || '';
@@ -327,8 +41,45 @@ export default function Orders() {
   const [activeTab, setActiveTab]               = useState('approved');
   const [selectedRx, setSelectedRx]             = useState(null);
   const [substituteModal, setSubstituteModal]   = useState(false);
+  const [substituteMedicine, setSubstituteMedicine] = useState('');
+  const [suggestions, setSuggestions]           = useState([]);   // free-text search results
+  const [groupedSubs, setGroupedSubs]           = useState([]);   // curated DB results per medicine
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [selectedSuggestion, setSelectedSuggestion] = useState(null);
 
-  // Real-time Firestore listener
+  const API_BASE = 'http://127.0.0.1:8000/api';
+
+  // ── On modal open: fetch curated substitutes for ALL medicines ──────────
+  useEffect(() => {
+    if (!substituteModal || !selectedRx) { setGroupedSubs([]); setSuggestions([]); return; }
+
+    const meds = selectedRx.medications || [];
+    const names = meds.map(m => m.name).filter(Boolean);
+    if (!names.length && selectedRx.medicationName) names.push(selectedRx.medicationName);
+    if (!names.length) return;
+
+    setSuggestionsLoading(true);
+    fetch(`${API_BASE}/medicines/substitutes/?names=${encodeURIComponent(names.join(','))}`)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => { if (data?.results) setGroupedSubs(data.results); })
+      .catch(() => {})
+      .finally(() => setSuggestionsLoading(false));
+  }, [substituteModal, selectedRx]);
+
+  // ── Free-text search (debounced) ────────────────────────────────────────
+  useEffect(() => {
+    if (!substituteModal) { setSuggestions([]); return; }
+    if (substituteMedicine.length < 2) { setSuggestions([]); return; }
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/medicines/suggestions/?q=${encodeURIComponent(substituteMedicine)}`);
+        if (res.ok) setSuggestions((await res.json()).suggestions || []);
+      } catch (_) {}
+    }, 300);
+    return () => clearTimeout(t);
+  }, [substituteMedicine, substituteModal]);
+
+  // Real-time Firestore listener — branch-filtered
   useEffect(() => {
     if (!branchId) return;
     const q = query(collection(db, 'incoming_prescriptions'), orderBy('createdAt', 'desc'));
@@ -342,58 +93,65 @@ export default function Orders() {
     });
   }, [branchId]);
 
-  // Apply substitutions → update Firestore
-  const handleSubstituteConfirm = async (substitutionList) => {
-    try {
-      const currentMeds = selectedRx.medications || [];
-      const updatedMeds = currentMeds.map(med => {
-        const sub = substitutionList.find(s => s.original === med.name);
-        if (!sub) return med;
-        return { ...med, name: sub.substitute, originalMedicine: med.name, price: sub.price ?? med.price ?? 0, substituted: true };
-      });
-      const newTotal = updatedMeds.reduce((sum, m) => sum + (m.price || 0), 0);
-      const summary  = substitutionList.map(s => `${s.original} → ${s.substitute}`).join(', ');
-      await updateDoc(doc(db, 'incoming_prescriptions', selectedRx.id), {
-        pharmacyStatus:      'substitution_suggested',
-        medications:         updatedMeds,
-        totalCost:           parseFloat(newTotal.toFixed(2)),
-        substitutionSummary: summary,
-        updatedAt:           serverTimestamp(),
-      });
-      setSubstituteModal(false);
-      setSelectedRx(null);
-    } catch { alert('Failed to apply substitutions'); }
-  };
+  const isApproved = (rx) => rx.patientApprovalStatus === 'approved' || rx.approvalStatus === 'approved';
+
+  // Filter to this branch only (pickup + delivery orders for this branch)
+  const branchRx = allPrescriptions.filter(
+    rx => rx.selectedPharmacy === branchKey
+  );
+
+  // Tab filter
+  const tabFiltered = activeTab === 'approved' ? branchRx.filter(isApproved) : branchRx;
+
+  // Search + status filter
+  const displayed = tabFiltered.filter(rx => {
+    const matchSearch = !search ||
+      resolvePatientName(rx).toLowerCase().includes(search.toLowerCase()) ||
+      resolvePrescriber(rx).toLowerCase().includes(search.toLowerCase()) ||
+      (rx.medications || []).some(m => m.name.toLowerCase().includes(search.toLowerCase()));
+    const matchStatus = statusFilter === 'all' || rx.pharmacyStatus === statusFilter;
+    return matchSearch && matchStatus;
+  });
+
+  // Stats
+  const totalOrders     = branchRx.length;
+  const dispensed       = branchRx.filter(r => r.pharmacyStatus === 'dispensed').length;
+  const pending         = branchRx.filter(r => r.pharmacyStatus === 'pending' || !r.pharmacyStatus).length;
+  const approvedCount   = branchRx.filter(isApproved).length;
+  const totalRevenue = branchRx
+    .filter(r => r.pharmacyStatus === 'dispensed')
+    .reduce((s, r) => {
+      const medsTotal = (r.medications || []).reduce((sum, m) => sum + ((m.quantity || 1) * (m.price || 0)), 0);
+      const hasDelivery = !!(r.deliveryAddress && r.deliveryAddress.trim().length > 0);
+      return s + medsTotal + (hasDelivery ? 25 : 0);
+    }, 0);
 
   const handleDispense = async (id, rx) => {
     try {
       await updateDoc(doc(db, 'incoming_prescriptions', id), {
         pharmacyStatus: 'dispensed',
-        dispensedAt:    serverTimestamp(),
-        dispensedBy:    `Pharmacist — ${branchName}`,
+        dispensedAt: serverTimestamp(),
+        dispensedBy: `Pharmacist — ${branchName}`,
       });
     } catch { alert('Failed to update status'); }
   };
 
-  const isApproved = (rx) => rx.patientApprovalStatus === 'approved' || rx.approvalStatus === 'approved';
-
-  const branchRx    = allPrescriptions.filter(rx => rx.selectedPharmacy === branchKey);
-  const tabFiltered = activeTab === 'approved' ? branchRx.filter(isApproved) : branchRx;
-  const displayed   = tabFiltered.filter(rx => {
-    const matchSearch = !search ||
-      resolvePatientName(rx).toLowerCase().includes(search.toLowerCase()) ||
-      resolvePrescriber(rx).toLowerCase().includes(search.toLowerCase()) ||
-      (rx.medications || []).some(m => m.name?.toLowerCase().includes(search.toLowerCase()));
-    return matchSearch && (statusFilter === 'all' || rx.pharmacyStatus === statusFilter);
-  });
-
-  const totalOrders   = branchRx.length;
-  const dispensed     = branchRx.filter(r => r.pharmacyStatus === 'dispensed').length;
-  const pending       = branchRx.filter(r => r.pharmacyStatus === 'pending' || !r.pharmacyStatus).length;
-  const approvedCount = branchRx.filter(isApproved).length;
-  const totalRevenue  = branchRx
-    .filter(r => r.pharmacyStatus === 'dispensed' && r.totalCost)
-    .reduce((s, r) => s + (r.totalCost || 0), 0);
+  const handleSubstituteConfirm = async () => {
+    if (!substituteMedicine.trim()) { alert('Enter a substitute medicine name'); return; }
+    try {
+      await updateDoc(doc(db, 'incoming_prescriptions', selectedRx.id), {
+        pharmacyStatus: 'substitution_suggested',
+        substituteMedicine,
+        substitutionNotes: `Suggested: ${substituteMedicine}${selectedSuggestion?.snomed_code ? ` (SNOMED:${selectedSuggestion.snomed_code})` : ''}`,
+        updatedAt: serverTimestamp(),
+      });
+      setSubstituteModal(false);
+      setSubstituteMedicine('');
+      setSelectedRx(null);
+      setSuggestions([]);
+      setSelectedSuggestion(null);
+    } catch { alert('Failed to suggest substitution'); }
+  };
 
   if (loading) {
     return (
@@ -415,11 +173,7 @@ export default function Orders() {
           {branchName && <p className="text-sm text-blue-600 font-medium mt-0.5">📍 {branchName}</p>}
         </div>
         <button
-          onClick={() => {
-            const csv = branchRx.map(r => `${resolvePatientName(r)},${resolvePrescriber(r)},${r.pharmacyStatus},${r.timestamp?.toLocaleDateString?.()}`).join('\n');
-            const b = new Blob([`Patient,Prescriber,Status,Date\n${csv}`], { type: 'text/csv' });
-            const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'orders.csv'; a.click();
-          }}
+          onClick={() => { const csv = branchRx.map(r => `${resolvePatientName(r)},${resolvePrescriber(r)},${r.pharmacyStatus},${r.timestamp?.toLocaleDateString?.()}`).join('\n'); const b = new Blob([`Patient,Prescriber,Status,Date\n${csv}`],{type:'text/csv'}); const a = document.createElement('a'); a.href=URL.createObjectURL(b); a.download='orders.csv'; a.click(); }}
           className="px-4 py-2 bg-blue-500 text-white rounded-lg flex items-center gap-1.5 text-sm hover:bg-blue-600"
         >
           <Download size={16}/> Export CSV
@@ -487,59 +241,101 @@ export default function Orders() {
       ) : (
         <div className="space-y-4">
           {displayed.map(rx => {
-            const cfg      = STATUS_CONFIG[rx.pharmacyStatus] || STATUS_CONFIG.pending;
-            const approved = isApproved(rx);
-            const branch   = BRANCH_MAP[rx.selectedPharmacy];
-            const meds     = rx.medications || [];
-            const rxTotal  = meds.reduce((s, m) => s + (m.price || 0), 0);
+            const cfg        = STATUS_CONFIG[rx.pharmacyStatus] || STATUS_CONFIG.pending;
+            const approved   = isApproved(rx);
+            const branch     = BRANCH_MAP[rx.selectedPharmacy];
+            const meds       = rx.medications || [];
+            const isDelivery = !!(rx.deliveryAddress && rx.deliveryAddress.trim().length > 0);
+            const DELIVERY_FEE = 25;
+
+            // Total: sum of (qty × price) per med + delivery fee if applicable
+            const medsTotal  = meds.reduce((sum, m) => sum + ((m.quantity || 1) * (m.price || 0)), 0);
+            const orderTotal = medsTotal + (isDelivery ? DELIVERY_FEE : 0);
 
             return (
               <div key={rx.id} className={`bg-white rounded-xl shadow-sm border-l-4 p-5 hover:shadow-md transition-shadow ${approved ? 'border-emerald-400' : 'border-gray-200'}`}>
                 <div className="flex justify-between items-start gap-4 flex-wrap">
                   <div className="flex-1 min-w-0">
 
-                    {/* Status row */}
+                    {/* Top row */}
                     <div className="flex flex-wrap items-center gap-2 mb-3">
                       <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${cfg.bg} ${cfg.text}`}>
                         {cfg.icon} {cfg.label}
                       </span>
                       {approved && (
-                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">✓ Patient Approved</span>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
+                          ✓ Patient Approved
+                        </span>
                       )}
-                      <span className="text-xs text-gray-400 ml-auto">{rx.timestamp?.toLocaleString?.() || 'Just now'}</span>
+                      {/* Fulfillment type badge */}
+                      {isDelivery ? (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-100 text-blue-700">
+                          🚚 Home Delivery
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                          🏪 Branch Pickup
+                        </span>
+                      )}
+                      <span className="text-xs text-gray-400 ml-auto">
+                        {rx.timestamp?.toLocaleString?.() || 'Just now'}
+                      </span>
                     </div>
 
-                    {/* Medications */}
+                    {/* Medications list with quantity × price */}
                     {meds.length > 0 ? (
                       <div className="mb-3">
                         <p className="text-xs text-gray-400 font-medium mb-1.5">💊 Medications ({meds.length})</p>
                         <div className="space-y-1">
-                          {meds.map((med, i) => (
-                            <div key={i} className={`flex items-center gap-2 border rounded-lg px-3 py-1.5 ${med.substituted ? 'bg-orange-50 border-orange-200' : 'bg-blue-50 border-blue-100'}`}>
-                              <span className="w-5 h-5 bg-blue-600 text-white text-[10px] font-black rounded-full flex items-center justify-center flex-shrink-0">{i+1}</span>
-                              <div className="flex-1 min-w-0">
-                                <span className="font-semibold text-gray-800 text-sm">{med.name}</span>
-                                {med.substituted && med.originalMedicine && (
-                                  <span className="text-xs text-orange-600 ml-2">(was: {med.originalMedicine})</span>
+                          {meds.map((med, i) => {
+                            const qty      = med.quantity || 1;
+                            const unitPrice = med.price   || 0;
+                            const lineTotal = qty * unitPrice;
+                            return (
+                              <div key={i} className="flex items-center gap-2 bg-blue-50 border border-blue-100 rounded-lg px-3 py-1.5">
+                                <span className="w-5 h-5 bg-blue-600 text-white text-[10px] font-black rounded-full flex items-center justify-center flex-shrink-0">{i+1}</span>
+                                <span className="font-semibold text-gray-800 text-sm flex-1">{med.name}</span>
+                                {med.dosage && <span className="text-xs text-gray-400">{med.dosage}</span>}
+                                {/* Quantity × unit price */}
+                                {unitPrice > 0 && (
+                                  <span className="text-xs text-gray-400">
+                                    {qty} × {unitPrice.toFixed(2)}
+                                  </span>
+                                )}
+                                {lineTotal > 0 && (
+                                  <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-lg">
+                                    {lineTotal.toFixed(2)} EGP
+                                  </span>
                                 )}
                               </div>
-                              {med.dosage && <span className="text-xs text-gray-400">{med.dosage}</span>}
-                              <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-lg flex-shrink-0">
-                                {med.price > 0 ? `${Number(med.price).toFixed(2)} EGP` : '0.00 EGP'}
-                              </span>
+                            );
+                          })}
+                        </div>
+                        {/* Order total with delivery fee breakdown */}
+                        {(() => {
+                          return orderTotal > 0 ? (
+                            <div className="mt-2 space-y-1">
+                              {medsTotal > 0 && (
+                                <div className="flex justify-end items-center gap-2 text-xs text-gray-400">
+                                  <span>Medicines:</span>
+                                  <span className="font-semibold text-gray-600">{medsTotal.toFixed(2)} EGP</span>
+                                </div>
+                              )}
+                              {isDelivery && (
+                                <div className="flex justify-end items-center gap-2 text-xs text-gray-400">
+                                  <span>Delivery fee:</span>
+                                  <span className="font-semibold text-blue-600">{DELIVERY_FEE.toFixed(2)} EGP</span>
+                                </div>
+                              )}
+                              <div className="flex justify-end items-center gap-2">
+                                <span className="text-xs text-gray-400">Total:</span>
+                                <span className="bg-emerald-600 text-white text-xs font-black px-3 py-1 rounded-lg">
+                                  {orderTotal.toFixed(2)} EGP
+                                </span>
+                              </div>
                             </div>
-                          ))}
-                        </div>
-                        {/* Total row */}
-                        <div className="mt-2 flex items-center justify-between px-1">
-                          <span className="text-xs text-gray-400">Medicines total</span>
-                          <div className="flex items-center gap-3">
-                            <span className="text-xs text-gray-500">total</span>
-                            <span className="bg-emerald-600 text-white text-xs font-black px-3 py-1 rounded-lg">
-                              {(rx.totalCost ?? rxTotal).toFixed(2)} EGP
-                            </span>
-                          </div>
-                        </div>
+                          ) : null;
+                        })()}
                       </div>
                     ) : (
                       <p className="font-semibold text-gray-800 mb-3">💊 {rx.medicationName || 'Unknown Medication'}</p>
@@ -547,14 +343,43 @@ export default function Orders() {
 
                     {/* Info grid */}
                     <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-sm">
-                      <div><p className="text-xs text-gray-400">Patient</p><p className="font-semibold text-gray-800">{resolvePatientName(rx)}</p></div>
-                      <div><p className="text-xs text-gray-400">Prescription</p><p className="font-semibold text-gray-800">{resolvePrescriber(rx)}</p></div>
-                      {branch && <div><p className="text-xs text-gray-400">📍 Pickup Branch</p><p className="font-semibold text-emerald-700">{branch.name}</p></div>}
+                      <div>
+                        <p className="text-xs text-gray-400">Patient</p>
+                        <p className="font-semibold text-gray-800">{resolvePatientName(rx)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-gray-400">Prescriber</p>
+                        <p className="font-semibold text-gray-800">{resolvePrescriber(rx)}</p>
+                      </div>
+                      {branch && (
+                        <div>
+                          <p className="text-xs text-gray-400">
+                            {isDelivery ? '🚚 Dispatching Branch' : '📍 Pickup Branch'}
+                          </p>
+                          <p className="font-semibold text-emerald-700">{branch.name}</p>
+                        </div>
+                      )}
+                      {rx.approvedAt && (
+                        <div>
+                          <p className="text-xs text-gray-400">Approved</p>
+                          <p className="font-semibold text-gray-700 text-xs">
+                            {rx.approvedAt?.toDate?.()?.toLocaleString?.() || String(rx.approvedAt)}
+                          </p>
+                        </div>
+                      )}
                     </div>
 
-                    {rx.pharmacyStatus === 'substitution_suggested' && rx.substitutionSummary && (
+                    {/* Delivery address — shown below the grid */}
+                    {isDelivery && rx.deliveryAddress && (
+                      <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-xl text-sm">
+                        <p className="text-xs font-black text-blue-600 uppercase mb-1">🚚 Delivery Address</p>
+                        <p className="font-semibold text-gray-800">{rx.deliveryAddress}</p>
+                      </div>
+                    )}
+
+                    {rx.pharmacyStatus === 'substitution_suggested' && (
                       <div className="mt-3 p-3 bg-orange-50 border border-orange-200 rounded-lg text-sm text-orange-800">
-                        🔄 <strong>Substitutions:</strong> {rx.substitutionSummary}
+                        🔄 <strong>Substitution:</strong> {rx.substituteMedicine}
                       </div>
                     )}
                     {rx.pharmacyStatus === 'dispensed' && (
@@ -579,16 +404,10 @@ export default function Orders() {
                       </>
                     )}
                     {rx.pharmacyStatus === 'substitution_suggested' && (
-                      <>
-                        <button onClick={() => handleDispense(rx.id, rx)}
-                          className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm font-semibold">
-                          ✅ Accept & Dispense
-                        </button>
-                        <button onClick={() => { setSelectedRx(rx); setSubstituteModal(true); }}
-                          className="px-4 py-2 bg-yellow-500 text-white rounded-lg hover:bg-yellow-600 text-sm font-semibold">
-                          🔄 Re-substitute
-                        </button>
-                      </>
+                      <button onClick={() => handleDispense(rx.id, rx)}
+                        className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm font-semibold">
+                        ✅ Accept & Dispense
+                      </button>
                     )}
                   </div>
                 </div>
@@ -598,13 +417,146 @@ export default function Orders() {
         </div>
       )}
 
-      {/* Substitution modal */}
-      {substituteModal && selectedRx && (
-        <SubstituteModal
-          rx={selectedRx}
-          onClose={() => { setSubstituteModal(false); setSelectedRx(null); }}
-          onConfirm={handleSubstituteConfirm}
-        />
+      {/* Substitute modal — curated DB + free-text search */}
+      {substituteModal && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-2xl p-6 max-w-xl w-full mx-4 shadow-2xl max-h-[90vh] flex flex-col">
+            <h2 className="text-xl font-bold text-gray-800 mb-1">Suggest Substitution</h2>
+            <p className="text-xs text-gray-400 mb-4">Curated substitutes shown per medication</p>
+
+            {/* Original medications */}
+            <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-xl flex-shrink-0">
+              <p className="text-xs font-black text-red-600 uppercase mb-1">Original Prescription</p>
+              {(selectedRx?.medications || []).map((m, i) => (
+                <p key={i} className="text-sm font-semibold text-gray-800">
+                  • {m.name}{m.dosage && <span className="text-gray-400 font-normal ml-1">— {m.dosage}</span>}
+                </p>
+              ))}
+              {!selectedRx?.medications?.length && (
+                <p className="text-sm font-semibold text-gray-800">• {selectedRx?.medicationName}</p>
+              )}
+            </div>
+
+            <div className="overflow-y-auto flex-1 space-y-4 pr-1">
+
+              {/* Curated substitutes grouped by medicine */}
+              {suggestionsLoading ? (
+                <div className="flex items-center gap-2 text-sm text-gray-400 py-4 justify-center">
+                  <div className="w-4 h-4 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"/>
+                  Loading substitutes…
+                </div>
+              ) : groupedSubs.length > 0 ? (
+                groupedSubs.map((group, gi) => (
+                  <div key={gi}>
+                    <p className="text-xs font-black text-gray-500 uppercase mb-2">
+                      Substitutes for <span className="text-blue-600">{group.medicine}</span>
+                      {group.generic && <span className="text-gray-400 font-normal ml-1">(Generic: {group.generic})</span>}
+                    </p>
+                    {group.substitutes.length === 0 ? (
+                      <p className="text-xs text-gray-400 italic pl-2">No substitutes found in database</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {group.substitutes.map((s, si) => (
+                          <button
+                            key={si}
+                            onClick={() => { setSubstituteMedicine(s.name); setSelectedSuggestion(s); }}
+                            disabled={!s.available}
+                            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all ${
+                              selectedSuggestion?.name === s.name
+                                ? 'bg-blue-600 text-white'
+                                : s.available
+                                ? 'bg-white hover:bg-blue-50 border border-gray-100'
+                                : 'bg-gray-50 opacity-50 cursor-not-allowed border border-gray-100'
+                            }`}
+                          >
+                            <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
+                              s.available
+                                ? selectedSuggestion?.name === s.name ? 'bg-white' : 'bg-emerald-400'
+                                : 'bg-red-400'
+                            }`}/>
+                            <div className="flex-1 min-w-0">
+                              <p className={`font-bold text-sm ${selectedSuggestion?.name === s.name ? 'text-white' : 'text-gray-800'}`}>
+                                {s.name}
+                              </p>
+                              <p className={`text-[10px] ${selectedSuggestion?.name === s.name ? 'text-blue-100' : 'text-gray-400'}`}>
+                                {s.available ? `${s.stock} ${s.unit} in stock` : 'Out of stock'} · {s.dosage}
+                              </p>
+                            </div>
+                            {s.price > 0 && (
+                              <span className={`text-xs font-black flex-shrink-0 ${selectedSuggestion?.name === s.name ? 'text-white' : 'text-emerald-600'}`}>
+                                {s.price.toFixed(2)} EGP
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ) : null}
+
+              {/* Free-text search */}
+              <div>
+                <p className="text-xs font-black text-gray-500 uppercase mb-2">Or search manually</p>
+                <div className="relative mb-2">
+                  <input
+                    type="text"
+                    value={substituteMedicine}
+                    onChange={e => { setSubstituteMedicine(e.target.value); setSelectedSuggestion(null); }}
+                    placeholder="Type medicine name…"
+                    className="w-full px-4 py-3 border-2 border-gray-200 focus:border-blue-500 rounded-xl outline-none font-semibold text-gray-800 text-sm"
+                  />
+                </div>
+                {suggestions.length > 0 && (
+                  <div className="space-y-1">
+                    {suggestions.map((s, i) => (
+                      <button key={i}
+                        onClick={() => { setSubstituteMedicine(s.name); setSelectedSuggestion(s); }}
+                        disabled={!s.available}
+                        className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-left transition-all ${
+                          selectedSuggestion?.name === s.name ? 'bg-blue-600 text-white' :
+                          s.available ? 'bg-white hover:bg-blue-50 border border-gray-100' :
+                          'bg-gray-50 opacity-50 cursor-not-allowed border border-gray-100'
+                        }`}
+                      >
+                        <span className={`w-2 h-2 rounded-full flex-shrink-0 ${s.available ? (selectedSuggestion?.name === s.name ? 'bg-white' : 'bg-emerald-400') : 'bg-red-400'}`}/>
+                        <span className={`font-semibold text-sm flex-1 ${selectedSuggestion?.name === s.name ? 'text-white' : 'text-gray-800'}`}>{s.name}</span>
+                        <span className={`text-[10px] ${selectedSuggestion?.name === s.name ? 'text-blue-100' : 'text-gray-400'}`}>
+                          {s.available ? `${s.stock} ${s.unit}` : 'Out of stock'}
+                        </span>
+                        {s.price > 0 && (
+                          <span className={`text-xs font-black ${selectedSuggestion?.name === s.name ? 'text-white' : 'text-emerald-600'}`}>
+                            {s.price.toFixed(2)} EGP
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Selected medicine display */}
+            {substituteMedicine && (
+              <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-xl text-sm flex-shrink-0">
+                <span className="text-xs text-blue-500 font-semibold">Selected: </span>
+                <span className="font-bold text-blue-800">{substituteMedicine}</span>
+              </div>
+            )}
+
+            <div className="flex gap-3 mt-4 flex-shrink-0">
+              <button
+                onClick={() => { setSubstituteModal(false); setSubstituteMedicine(''); setSelectedRx(null); setSuggestions([]); setGroupedSubs([]); setSelectedSuggestion(null); }}
+                className="flex-1 px-4 py-3 bg-gray-100 text-gray-700 rounded-xl hover:bg-gray-200 font-semibold"
+              >Cancel</button>
+              <button
+                onClick={handleSubstituteConfirm}
+                disabled={!substituteMedicine.trim()}
+                className="flex-1 px-4 py-3 bg-yellow-500 hover:bg-yellow-600 disabled:bg-gray-300 text-white rounded-xl font-bold"
+              >Suggest Substitution</button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

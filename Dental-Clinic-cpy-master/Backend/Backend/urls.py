@@ -22,6 +22,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('api.urls')),
     path('api/', include('stock.urls')),
+    path('api/', include('medical_records.urls')),
     path('api/fhir/', include('fhir.urls')),   # FHIR R4 endpoints
 ]
 

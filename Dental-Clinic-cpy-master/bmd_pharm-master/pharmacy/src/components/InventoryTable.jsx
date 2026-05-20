@@ -1,4 +1,4 @@
-﻿// components/InventoryTable.jsx
+// components/InventoryTable.jsx
 import React, { useState } from 'react';
 import { AlertCircle, Eye, XCircle, Circle } from 'lucide-react';
 
@@ -74,7 +74,6 @@ function InventoryTable({ inventory }) {
           <tbody>
             {withExpiry.map((item) => {
               const stockStatus = getStockStatus(item.stock);
-              const indicatorColor = item.allGood ? 'text-emerald-500' : 'text-orange-500';
 
               return (
                 <tr key={item.id} className="border-t border-gray-200 hover:bg-gray-50">

@@ -1,6 +1,6 @@
 // pages/Inventory.jsx
 import React, { useState } from 'react';
-import { Search, Filter, Plus, Edit, Trash2, AlertCircle, ChevronDown } from 'lucide-react';
+import { Search, Filter, Plus, Trash2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useInventory } from '../contexts/InventoryContext';
 import InventoryTable from '../components/InventoryTable';
@@ -14,7 +14,7 @@ function Inventory() {
   const [disposeConfirm, setDisposeConfirm] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
 
-  const { inventory, getLowStockItems, getExpiringItems, deleteMedicine } = useInventory();
+  const { inventory, getExpiringItems, deleteMedicine } = useInventory();
 
   // Function to view urgent items
   const handleViewUrgent = () => {

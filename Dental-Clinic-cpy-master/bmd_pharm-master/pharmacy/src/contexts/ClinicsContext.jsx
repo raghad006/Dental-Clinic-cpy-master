@@ -15,8 +15,6 @@ export const ClinicsProvider = ({ children }) => {
   const [clinics, setClinics] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [unsubscribeClinics, setUnsubscribeClinics] = useState(null);
-
   // Initialize clinics data
   useEffect(() => {
     setLoading(true);

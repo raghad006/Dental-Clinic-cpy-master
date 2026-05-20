@@ -9,7 +9,8 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
 from datetime import datetime as dt, datetime, timedelta, time as dt_time
 from django.utils import timezone
-from medical_records.models import Prescription, PrescriptionItem, SubstitutionRecord
+from medical_records.models import Prescription ,PrescriptionItem 
+from stock.models import Medicine
 from .serializers import (
     ClinicUserRegisterSerializer,
     PatientRegisterSerializer,
@@ -25,7 +26,6 @@ from .serializers import (
 from . import serializers ;  
 from .models import ClinicUser, Patient, Appointment, ClinicPatient
 from rest_framework.views import APIView
-from django.db import transaction
 # ================= STAFF & PATIENT VIEWS =================
 
 class ClinicUserRegisterView(generics.CreateAPIView):
@@ -159,9 +159,9 @@ class AppointmentListCreateView(generics.ListCreateAPIView):
             queryset = queryset.filter(patient__patient_id=patient_id)
 
         if status_filter == "upcoming":
-            queryset = queryset.filter(date__gte=datetime.date.today())
+            queryset = queryset.filter(date__gte=dt.today().date())
         elif status_filter == "previous":
-            queryset = queryset.filter(date__lt=datetime.date.today())
+            queryset = queryset.filter(date__lt=dt.today().date())
 
         return queryset
 
@@ -305,7 +305,7 @@ def get_doctor_availability(request, doctor_id):
         except ValueError:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=400)
     else:
-        start_date = datetime.date.today()
+        start_date = dt.today().date()
 
     availability = []
     for i in range(days):
@@ -419,6 +419,90 @@ class PrescriptionSendToPharmacyView(APIView):
         }, status=500)
 
 
+class PrescriptionItemApproveSubstituteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, item_id):
+        substitute_id = request.data.get('substitute_id')
+        if not substitute_id:
+            return Response({'error': 'substitute_id is required.'}, status=400)
+
+        try:
+            item = PrescriptionItem.objects.get(pk=item_id)
+        except PrescriptionItem.DoesNotExist:
+            return Response({'error': 'Prescription item not found.'}, status=404)
+
+        try:
+            substitute = Medicine.objects.get(pk=substitute_id)
+        except Medicine.DoesNotExist:
+            return Response({'error': 'Substitute medicine not found.'}, status=404)
+
+        item.substitute_medicine = substitute
+        item.substitute_status = 'approved'
+        item.substitute_notes = request.data.get('note', '')
+        item.save(update_fields=['substitute_medicine', 'substitute_status', 'substitute_notes'])
+
+        return Response({
+            'success': True,
+            'message': 'Substitute approved.',
+            'substitute_medicine': substitute.id,
+            'substitute_status': item.substitute_status,
+        })
+
+
+class PrescriptionItemRejectSubstituteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, item_id):
+        try:
+            item = PrescriptionItem.objects.get(pk=item_id)
+        except PrescriptionItem.DoesNotExist:
+            return Response({'error': 'Prescription item not found.'}, status=404)
+
+        item.substitute_status = 'rejected'
+        item.substitute_notes = request.data.get('note', '')
+        item.save(update_fields=['substitute_status', 'substitute_notes'])
+
+        return Response({
+            'success': True,
+            'message': 'Substitute rejected.',
+            'substitute_status': item.substitute_status,
+        })
+
+
+class PrescriptionItemReplaceWithSubstituteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, item_id):
+        substitute_id = request.data.get('substitute_id')
+        if not substitute_id:
+            return Response({'error': 'substitute_id is required.'}, status=400)
+
+        try:
+            item = PrescriptionItem.objects.get(pk=item_id)
+        except PrescriptionItem.DoesNotExist:
+            return Response({'error': 'Prescription item not found.'}, status=404)
+
+        try:
+            substitute = Medicine.objects.get(pk=substitute_id)
+        except Medicine.DoesNotExist:
+            return Response({'error': 'Substitute medicine not found.'}, status=404)
+
+        item.medicine = substitute.name
+        item.dosage = substitute.dosage
+        item.substitute_medicine = substitute
+        item.substitute_status = 'approved'
+        item.substitute_notes = request.data.get('note', '')
+        item.save(update_fields=['medicine', 'dosage', 'substitute_medicine', 'substitute_status', 'substitute_notes'])
+
+        return Response({
+            'success': True,
+            'message': 'Prescription item replaced with substitute.',
+            'substitute_medicine': substitute.id,
+            'substitute_status': item.substitute_status,
+        })
+
+
 class PrescriptionSyncPharmacyStatusView(APIView):
     def post(self, request, pk):
         try:
@@ -479,12 +563,14 @@ class ExaminationCreateView(generics.CreateAPIView):
         try:
             patient = ClinicPatient.objects.get(patient_id=patient_id)
         except ClinicPatient.DoesNotExist:
-            raise serializers.ValidationError("Patient not found")
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError("Patient not found")
 
         # Link to latest appointment
         appointment = Appointment.objects.filter(patient=patient).order_by("-date", "-time").first()
         if not appointment:
-            raise serializers.ValidationError("Patient has no appointment")
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError("Patient has no appointment")
 
         serializer.save(appointment=appointment)
 
@@ -626,6 +712,7 @@ class PrescriptionApprovalDetailView(APIView):
             "approval_status": prescription.approval_status,
             "approved_at": prescription.approved_at,
             "selected_pharmacy": prescription.selected_pharmacy,
+            "delivery_address": prescription.delivery_address or "",
             "notes": prescription.notes,
             "created_at": prescription.created_at,
             "patient": {
@@ -660,6 +747,7 @@ class PrescriptionApproveView(APIView):
 
         action = request.data.get("action")  # "approve" or "reject"
         selected_pharmacy = request.data.get("selected_pharmacy", "")
+        delivery_address  = request.data.get("delivery_address", "").strip()
 
         if action not in ("approve", "reject"):
             return Response({"error": "action must be 'approve' or 'reject'"}, status=400)
@@ -667,10 +755,12 @@ class PrescriptionApproveView(APIView):
         from django.utils import timezone as tz
 
         if action == "approve":
-            prescription.approval_status = "approved"
-            prescription.approved_at = tz.now()
+            prescription.approval_status   = "approved"
+            prescription.approved_at       = tz.now()
             prescription.selected_pharmacy = selected_pharmacy
-            prescription.save(update_fields=["approval_status", "approved_at", "selected_pharmacy"])
+            # Save delivery_address whenever it is provided (delivery orders now use a real branch ID)
+            prescription.delivery_address  = delivery_address
+            prescription.save(update_fields=["approval_status", "approved_at", "selected_pharmacy", "delivery_address"])
 
             # Auto-send to pharmacy via FHIR
             from medical_records.services import send_prescription_to_pharmacy
@@ -695,8 +785,8 @@ class PrescriptionApproveView(APIView):
 class PrescriptionInventoryCheckView(APIView):
     """
     POST /api/prescriptions/check-inventory/
+    Checks the PHARMACY Firebase inventory (not clinic Django stock).
     Body: { "items": [{"medicine": "Panadol"}, ...] }
-    Returns full stock results, warnings, total cost, and unavailable list.
     """
     permission_classes = [AllowAny]
 
@@ -705,172 +795,114 @@ class PrescriptionInventoryCheckView(APIView):
         if not items:
             return Response({"results": [], "warnings": [], "total_cost": 0.0, "unavailable": []})
 
-        from medical_records.inventory_service import check_prescription_inventory
-        data = check_prescription_inventory(items)
+        from medical_records.firebase_inventory import check_pharmacy_inventory
+        data = check_pharmacy_inventory(items)
         return Response(data)
 
 
-class PrescriptionAlternativesView(APIView):
+class MedicineSubstitutesView(APIView):
     """
-    POST /api/prescriptions/alternatives/
-    Body: { "medicines": ["Cefalexin", "Ibuprofen"] }
+    GET /api/medicines/substitutes/?names=Cefalexin,Paracetamol,Ibuprofen
 
-    Returns per-medicine substitutes from the fixed SUBSTITUTIONS map,
-    filtered to only in-stock, non-expired items.
+    For EACH medicine name in the list:
+    1. Look it up in the curated Medicine database (by name, case-insensitive)
+    2. Return its substitutes (same generic_name, in stock)
+    3. Also check Firebase pharmacy inventory for real-time stock status
 
-    Response:
-    {
-        "per_medicine": [
-            {
-                "medicine": "Amoxicillin",
-                "substitutes": [
-                    { "name": "Cefalexin", "stock": 85, "unit": "capsules", "price": 18.50 },
-                    ...
-                ]
-            },
-            ...
-        ]
-    }
+    Returns grouped results — one entry per medicine in the prescription.
+    Used by the pharmacist substitute modal.
     """
     permission_classes = [AllowAny]
 
-    def post(self, request):
-        medicines = request.data.get("medicines", [])
-        if not medicines:
-            return Response({"per_medicine": []})
+    def get(self, request):
+        names_param = request.query_params.get("names", "").strip()
+        if not names_param:
+            return Response({"results": []})
 
-        from medical_records.inventory_service import _get_substitutes_for
+        names = [n.strip() for n in names_param.split(",") if n.strip()]
 
-        per_medicine = []
-        for name in medicines:
-            name = name.strip()
-            if not name:
+        from stock.models import Medicine
+        from medical_records.firebase_inventory import _fetch_all_inventory, _valid_stock, _find_in_inventory
+
+        # Fetch Firebase inventory once for all lookups
+        firebase_inv = _fetch_all_inventory()
+
+        results = []
+        for name in names:
+            # Find in curated DB (case-insensitive)
+            med = Medicine.objects.filter(name__iexact=name).first()
+            if not med:
+                # Try partial match
+                med = Medicine.objects.filter(name__icontains=name).first()
+
+            if not med:
+                results.append({
+                    "medicine":    name,
+                    "found":       False,
+                    "generic":     None,
+                    "substitutes": [],
+                })
                 continue
-            substitutes = _get_substitutes_for(name)
-            per_medicine.append({
-                "medicine":   name,
-                "substitutes": substitutes,
+
+            # Get all substitutes (same generic_name)
+            subs = Medicine.objects.filter(
+                generic_name=med.generic_name
+            ).exclude(pk=med.pk).order_by("-stock_quantity")
+
+            sub_list = []
+            for s in subs:
+                # Check real-time Firebase stock
+                fb_item = _find_in_inventory(s.name, firebase_inv)
+                if fb_item:
+                    real_stock = _valid_stock(fb_item)
+                    price      = float(fb_item.get("price") or 0.0)
+                    unit       = fb_item.get("unit", "units")
+                else:
+                    real_stock = s.stock_quantity
+                    price      = 0.0
+                    unit       = "units"
+
+                sub_list.append({
+                    "id":          s.id,
+                    "name":        s.name,
+                    "generic":     s.generic_name,
+                    "dosage":      s.dosage,
+                    "category":    s.category,
+                    "stock":       real_stock,
+                    "price":       price,
+                    "unit":        unit,
+                    "available":   real_stock > 0,
+                })
+
+            # Sort: available first, then by stock desc
+            sub_list.sort(key=lambda x: (not x["available"], -x["stock"]))
+
+            results.append({
+                "medicine":    med.name,
+                "generic":     med.generic_name,
+                "found":       True,
+                "substitutes": sub_list,
             })
 
-        return Response({"per_medicine": per_medicine})
+        return Response({"results": results})
 
 
-class PrescriptionDispenseView(APIView):
+class MedicineSuggestionsView(APIView):
     """
-    POST /api/prescriptions/<pk>/dispense/
-
-    Body: {
-      "selectedSubstitutions": { "Amoxicillin": "Keflex", ... }
-    }
-
-    Performs final inventory verification, reduces stock quantities, and
-    records the final dispensed items and total price in `prescription.pharmacy_response`.
-    This endpoint is pharmacy-local only (no clinic/FHIR sync or approvals).
+    GET /api/medicines/suggestions/?q=Cefa
+    Returns Firebase inventory items matching the query + SNOMED alternatives.
+    Expired stock is excluded.
     """
     permission_classes = [AllowAny]
 
-    def post(self, request, pk=None):
-        from medical_records.inventory_service import _lookup_stock, _get_substitutes_for, _is_expired
-        try:
-            prescription = Prescription.objects.get(pk=pk)
-        except Prescription.DoesNotExist:
-            return Response({"error": "Prescription not found."}, status=status.HTTP_404_NOT_FOUND)
+    def get(self, request):
+        q = request.query_params.get("q", "").strip()
+        if len(q) < 2:
+            return Response({"suggestions": []})
 
-        selected = request.data.get("selectedSubstitutions", {}) or {}
-        # normalize keys for case-insensitive matching
-        selected_norm = {k.strip().lower(): v.strip() for k, v in selected.items() if k and v}
+        from medical_records.inventory_service import _snomed_code_for
+        from medical_records.firebase_inventory import get_pharmacy_inventory_for_suggestions
 
-        # build list of items to dispense
-        dispensed_items = []
-        unavailable = []
-        total = 0.0
-
-        # First pass: verify availability and valid substitution choices
-        for item in prescription.items.all():
-            original = (item.medicine or "").strip()
-            qty = getattr(item, 'quantity', 1) or 1
-            orig_key = original.lower()
-            chosen_name = selected_norm.get(orig_key) or original
-
-            # If a substitution was chosen, verify it's allowed (in fixed map and in-stock)
-            if chosen_name and chosen_name.lower() != original.lower():
-                allowed = [s["name"] for s in _get_substitutes_for(original)]
-                if chosen_name not in allowed and chosen_name not in [a for a in allowed]:
-                    unavailable.append({"medicine": original, "reason": "invalid_substitution", "candidate": chosen_name})
-                    continue
-
-            stock = _lookup_stock(chosen_name)
-            if not stock.get("found"):
-                unavailable.append({"medicine": chosen_name, "reason": "not_in_stock"})
-                continue
-            if stock.get("quantity", 0) <= 0:
-                unavailable.append({"medicine": chosen_name, "reason": "out_of_stock"})
-                continue
-            if stock.get("quantity", 0) < qty:
-                unavailable.append({"medicine": chosen_name, "reason": "insufficient_quantity", "requested": qty, "available": stock.get("quantity", 0)})
-                continue
-            if _is_expired(stock.get("expiry_date")):
-                unavailable.append({"medicine": chosen_name, "reason": "expired"})
-                continue
-
-            unit_price = float(stock.get("price", 0.0) or 0.0)
-            line_total = unit_price * qty
-            dispensed_items.append({
-                "original": original,
-                "selected_substitute": chosen_name if chosen_name.lower() != original.lower() else None,
-                "dispensed": stock.get("item_name", chosen_name),
-                "unit_price": unit_price,
-                "quantity": qty,
-                "line_total": round(line_total, 2),
-            })
-            total += line_total
-
-        if unavailable:
-            return Response({"error": "Some items unavailable or invalid substitutions.", "unavailable": unavailable}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Second pass: commit inventory changes atomically and save prescription response
-        from stock.models import StockItem, StockEntry
-        with transaction.atomic():
-            # create substitution audit records and decrement stock by requested quantities
-            for entry in dispensed_items:
-                med_name = entry["dispensed"]
-                qty = int(entry.get("quantity", 1))
-                unit_price = float(entry.get("unit_price", 0.0) or 0.0)
-
-                stock = _lookup_stock(med_name)
-                # find the StockItem and latest StockEntry used by _lookup_stock
-                stock_item = StockItem.objects.filter(name__icontains=med_name, category="Medications").first()
-                if not stock_item:
-                    transaction.set_rollback(True)
-                    return Response({"error": f"Stock item missing during commit: {med_name}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-                stock_entry = StockEntry.objects.filter(item=stock_item).order_by("-created_at").first()
-                if not stock_entry or stock_entry.quantity < qty:
-                    transaction.set_rollback(True)
-                    return Response({"error": f"Insufficient stock during commit: {med_name}"}, status=status.HTTP_400_BAD_REQUEST)
-                stock_entry.quantity = max(0, stock_entry.quantity - qty)
-                stock_entry.save(update_fields=["quantity"])
-
-                # find the matching prescription item to attach to record (best-effort)
-                pres_item = prescription.items.filter(medicine__icontains=entry.get("original")[:50]).first()
-
-                SubstitutionRecord.objects.create(
-                    prescription=prescription,
-                    prescription_item=pres_item,
-                    original_medicine=entry.get("original"),
-                    chosen_substitute=entry.get("selected_substitute"),
-                    dispensed_medicine=med_name,
-                    quantity=qty,
-                    price=unit_price,
-                    pharmacist=getattr(request, 'user', None) if getattr(request, 'user', None) and getattr(request.user, 'is_authenticated', False) else None,
-                )
-
-            # save final pharmacy response on prescription
-            prescription.pharmacy_response = {
-                "dispensedItems": dispensed_items,
-                "total": round(total, 2),
-            }
-            prescription.pharmacy_status = "completed"
-            prescription.sent_to_pharmacy = True
-            prescription.save(update_fields=["pharmacy_response", "pharmacy_status", "sent_to_pharmacy"])
-
-        return Response({"dispensedItems": dispensed_items, "total": round(total, 2)})
+        snomed_code = _snomed_code_for(q)
+        suggestions = get_pharmacy_inventory_for_suggestions(q)
+        return Response({"suggestions": suggestions, "snomed_code": snomed_code})

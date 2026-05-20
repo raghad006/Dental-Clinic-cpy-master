@@ -1,5 +1,5 @@
 import React, { useContext, useState, useEffect } from "react";
-import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
+import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { UserContext } from "./context/UserContext";
 
 import Home from "./pages/Home";
@@ -34,6 +34,7 @@ export default function App() {
   const [isCollapsed, setIsCollapsed] = useState(true);
   const [loadingUser, setLoadingUser] = useState(true);
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
     const firstName = localStorage.getItem("user_first_name");
@@ -55,7 +56,7 @@ export default function App() {
   }
 
   // ── Public approval route — always reachable, no auth needed ─────────────
-  if (window.location.pathname.startsWith("/approve/")) {
+  if (location.pathname.startsWith("/approve/")) {
     return (
       <Routes>
         <Route path="/approve/:token" element={<PrescriptionApprovalPage />} />

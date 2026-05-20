@@ -8,11 +8,29 @@ const VALID_STATUSES = new Set(['pending', 'received', 'preparing', 'dispensed',
 /**
  * FHIR Receiver Cloud Function
  *
- * Receives FHIR R4 MedicationRequest resources from Dentix Clinic. A request
- * may be a single MedicationRequest or a Bundle containing MedicationRequest
- * entries. Each MedicationRequest is stored separately for the pharmacy UI.
+ * Accepts two formats from the Django backend:
+ *
+ * 1. Single MedicationRequest  — one item prescription
+ * 2. Bundle of MedicationRequests — multi-item prescription
+ *
+ * The Django backend also sends custom extension fields prefixed with "_":
+ *   _approvalStatus, _selectedPharmacy, _deliveryAddress, _approvedAt,
+ *   _selectedPharmacyName
+ *
+ * All items in a Bundle share the same prescriptionId (groupIdentifier).
+ * We store ONE document per prescription (not per item) so the pharmacy
+ * UI sees one card per prescription with a medications[] array.
  */
 exports.fhirReceiver = functions.https.onRequest(async (req, res) => {
+  // Allow CORS from any origin (clinic backend calls this)
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type, application/fhir+json');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).send('');
+  }
+
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
   }
@@ -29,57 +47,105 @@ exports.fhirReceiver = functions.https.onRequest(async (req, res) => {
   }
 
   try {
-    const saved = [];
-    const batch = admin.firestore().batch();
+    // All items share the same prescription identity — read from the first one
+    const first = medicationRequests[0];
+    const prescriptionId = String(
+      first.groupIdentifier?.value ||
+      first.identifier?.[0]?.value ||
+      first.id ||
+      `rx-${Date.now()}`
+    );
 
-    medicationRequests.forEach((resource) => {
-      const parsed = parseMedicationRequest(resource);
-      const documentId = `${parsed.prescriptionId}-${resource.id || Date.now()}`;
-      const docRef = admin.firestore().collection(INCOMING_COLLECTION).doc(documentId);
-
-      batch.set(docRef, {
-        originalFhirResource: resource,
-        resourceType: resource.resourceType,
-        prescriptionId: parsed.prescriptionId,
-        patientReference: parsed.patientReference,
-        patientName: parsed.patientName,
-        prescriber: parsed.prescriber,
-        medicationName: parsed.medicationName,
-        dosageInstruction: parsed.dosageInstruction,
-        authoredOn: parsed.authoredOn,
-        encounterReference: parsed.encounterReference,
-        pharmacyStatus: 'pending',
-        status: 'pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        timestamp: admin.firestore.FieldValue.serverTimestamp(),
-        source: 'Dentix Clinic',
-        isIncomingPrescription: true,
-      }, { merge: true });
-
-      saved.push({
-        documentId,
-        prescriptionId: parsed.prescriptionId,
-        medicationRequestId: resource.id || null,
-      });
+    // Build the medications array from all MedicationRequest items
+    const medications = medicationRequests.map((resource) => {
+      const med = resource.medicationCodeableConcept || {};
+      const dosageItem = (resource.dosageInstruction || [{}])[0];
+      return {
+        name: med.text || med.coding?.[0]?.display || 'Unknown Medication',
+        dosage: dosageItem.text || dosageItem.timing?.code?.text || '',
+        price: 0,  // price is filled in by the Firestore REST write from Django
+      };
     });
 
-    await batch.commit();
+    // Patient / prescriber from first item
+    const patientReference = first.subject?.reference || 'Unknown';
+    const patientName      = first.subject?.display   || patientReference;
+    const prescriber       = first.requester?.display  || first.requester?.reference || 'Unknown Prescriber';
+
+    // Custom extension fields sent by Django backend
+    const approvalStatus      = first._approvalStatus      || 'pending';
+    const selectedPharmacy    = first._selectedPharmacy    || '';
+    const selectedPharmacyName = first._selectedPharmacyName || '';
+    const deliveryAddress     = first._deliveryAddress     || '';
+    const approvedAt          = first._approvedAt          || '';
+
+    const documentId = `prescription-${prescriptionId}`;
+    const docRef = admin.firestore().collection(INCOMING_COLLECTION).doc(documentId);
+
+    await docRef.set({
+      // Raw FHIR for reference
+      originalFhirResources: medicationRequests,
+      resourceType: 'Prescription',
+
+      // Identity
+      prescriptionId,
+      patientReference,
+      patientName,
+      prescriber,
+
+      // Medications array (all items)
+      medications,
+      medicationCount: medications.length,
+      // Keep single medicationName for backward compat
+      medicationName: medications[0]?.name || 'Unknown Medication',
+      dosageInstruction: medications[0]?.dosage || '',
+
+      // Pharmacy workflow
+      pharmacyStatus: 'pending',
+      status: 'pending',
+
+      // Patient approval (from WhatsApp flow)
+      patientApprovalStatus: approvalStatus,
+      approvalStatus,
+      selectedPharmacy,
+      selectedPharmacyName,
+      deliveryAddress,
+      approvedAt,
+
+      // Metadata
+      authoredOn: first.authoredOn || null,
+      encounterReference: first.encounter?.reference || null,
+      source: 'Dentix Clinic',
+      isIncomingPrescription: true,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
 
     return res.status(200).json({
       success: true,
-      message: 'FHIR MedicationRequest received',
+      message: 'FHIR prescription received and stored',
       resourceType: payload.resourceType,
-      pharmacyStatus: 'received',
-      savedCount: saved.length,
-      saved,
+      pharmacyStatus: 'pending',
+      prescriptionId,
+      documentId,
+      medicationCount: medications.length,
     });
+
   } catch (error) {
     console.error('Error processing FHIR resource:', error);
     return res.status(500).json({ error: error.message });
   }
 });
 
+/**
+ * Update the pharmacy status of a stored prescription.
+ */
 exports.updatePrescriptionStatus = functions.https.onRequest(async (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') return res.status(204).send('');
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
   }
@@ -101,7 +167,11 @@ exports.updatePrescriptionStatus = functions.https.onRequest(async (req, res) =>
   return res.status(200).json({ success: true, documentId, pharmacyStatus });
 });
 
+/**
+ * Health check endpoint.
+ */
 exports.healthCheck = functions.https.onRequest(async (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
   return res.status(200).json({
     status: 'healthy',
     service: 'fhirReceiver',
@@ -109,43 +179,16 @@ exports.healthCheck = functions.https.onRequest(async (req, res) => {
   });
 });
 
+// ── Helpers ───────────────────────────────────────────────────────────────
+
 function extractMedicationRequests(payload) {
   if (payload.resourceType === 'MedicationRequest') {
     return [payload];
   }
-
   if (payload.resourceType !== 'Bundle' || !Array.isArray(payload.entry)) {
     return [];
   }
-
   return payload.entry
     .map((entry) => entry && entry.resource)
-    .filter((resource) => resource && resource.resourceType === 'MedicationRequest');
-}
-
-function parseMedicationRequest(resource) {
-  const patientReference = resource.subject?.reference || 'Unknown';
-  const patientName = resource.subject?.display || patientReference;
-  const prescriber = resource.requester?.display || resource.requester?.reference || 'Unknown Prescriber';
-  const medicationName = resource.medicationCodeableConcept?.text ||
-    resource.medicationCodeableConcept?.coding?.[0]?.display ||
-    'Unknown Medication';
-  const dosageInstruction = resource.dosageInstruction?.[0]?.text ||
-    resource.dosageInstruction?.[0]?.timing?.code?.text ||
-    '';
-  const prescriptionId = resource.groupIdentifier?.value ||
-    resource.identifier?.[0]?.value ||
-    resource.id ||
-    'unknown';
-
-  return {
-    prescriptionId: String(prescriptionId),
-    patientReference,
-    patientName,
-    prescriber,
-    medicationName,
-    dosageInstruction,
-    authoredOn: resource.authoredOn || null,
-    encounterReference: resource.encounter?.reference || null,
-  };
+    .filter((r) => r && r.resourceType === 'MedicationRequest');
 }

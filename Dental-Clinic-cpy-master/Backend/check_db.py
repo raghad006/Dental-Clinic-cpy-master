@@ -1,0 +1,10 @@
+import sqlite3
+conn = sqlite3.connect('db.sqlite3')
+cur = conn.cursor()
+cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'medical_records%'")
+print("Tables:", cur.fetchall())
+cur.execute("PRAGMA table_info(django_migrations)")
+print("django_migrations columns:", cur.fetchall())
+cur.execute("SELECT * FROM django_migrations WHERE app='medical_records'")
+print("Applied migrations:", cur.fetchall())
+conn.close()

@@ -446,6 +446,7 @@ def _add_prescription_identity(resource, prescription):
     # Attach approval metadata so the pharmacy frontend can read it
     resource["_approvalStatus"]   = prescription.approval_status
     resource["_selectedPharmacy"] = prescription.selected_pharmacy or ""
+    resource["_deliveryAddress"]  = prescription.delivery_address or ""
     resource["_approvedAt"]       = str(prescription.approved_at) if prescription.approved_at else ""
     _BRANCH_NAMES = {
         "pharmacy_october": "October Branch",
@@ -658,6 +659,7 @@ def _firestore_document_for_medication_request(resource):
         "patientApprovalStatus": resource.get("_approvalStatus", "pending"),
         "approvalStatus":        resource.get("_approvalStatus", "pending"),
         "selectedPharmacy":      resource.get("_selectedPharmacy", ""),
+        "deliveryAddress":       resource.get("_deliveryAddress", ""),
         "approvedAt":            resource.get("_approvedAt", ""),
     }
 

@@ -1,12 +1,12 @@
 // pages/ConnectedClinics.jsx
-import React, { useState } from 'react';
-import { Building2, Phone, Mail, MapPin, Calendar, Package, Eye, Users, Activity } from 'lucide-react';
+import React from 'react';
+import { Building2, Phone, Mail, MapPin, Package, Eye, Users, Activity } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useClinics } from '../contexts/ClinicsContext';
 
 const ConnectedClinics = () => {
   const navigate = useNavigate();
-  const { clinics, loading, error, connectClinic } = useClinics();
+  const { clinics, loading, error } = useClinics();
 
   const handleConnectNewClinic = () => {
     navigate('/clinics/connect');

@@ -1,9 +1,7 @@
-// Import the functions you need from the SDKs you need
 import { initializeApp } from "firebase/app";
 import { getFirestore } from "firebase/firestore";
-import { getAnalytics } from "firebase/analytics";
+import { getAnalytics, isSupported } from "firebase/analytics";
 
-// Your web app's Firebase configuration
 const firebaseConfig = {
   apiKey: "AIzaSyCdtYyhuuT0NbaiyjzeEwxJQzmC6yR50Zg",
   authDomain: "pharmacy-system-e185c.firebaseapp.com",
@@ -14,7 +12,12 @@ const firebaseConfig = {
   measurementId: "G-XKCLZNSY53"
 };
 
-// Initialize Firebase
 const app = initializeApp(firebaseConfig);
-export const analytics = getAnalytics(app);
 export const db = getFirestore(app);
+
+// Analytics is optional — only initialise when the browser supports it
+// (avoids crashes in SSR / test environments)
+export let analytics = null;
+isSupported().then((supported) => {
+  if (supported) analytics = getAnalytics(app);
+}).catch(() => {});

@@ -3,7 +3,7 @@ import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { 
   LayoutDashboard, Package, ShoppingCart, Truck,
-  PlusCircle, Pill, Settings, Building2, LogOut, User
+  PlusCircle, Pill, Settings, Building2, LogOut
 } from 'lucide-react';
 
 const Sidebar = () => {
@@ -22,7 +22,6 @@ const Sidebar = () => {
   const navItems = [
     { path: '/dashboard',    icon: LayoutDashboard, label: 'Dashboard'    },
     { path: '/clinics',      icon: Building2,       label: 'Clinics'      },
-    { path: '/doctor/approvals', icon: User,         label: 'Doctor Requests' },
     { path: '/orders',       icon: ShoppingCart,    label: 'Orders'       },
     { path: '/inventory',    icon: Package,         label: 'Inventory'    },
     { path: '/suppliers',    icon: Truck,           label: 'Suppliers'    },

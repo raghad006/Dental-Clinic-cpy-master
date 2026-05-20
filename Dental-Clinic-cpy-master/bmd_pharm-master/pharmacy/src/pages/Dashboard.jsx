@@ -1,14 +1,12 @@
 // pages/Dashboard.jsx
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Building2,
   Package,
-  TrendingUp,
   Clock,
   ArrowRight,
   AlertCircle,
   Pill,
-  DollarSign,
   ChevronRight,
   Plus,
   ShoppingBag,
@@ -24,21 +22,12 @@ import { useClinics } from '../contexts/ClinicsContext';
 
 function Dashboard() {
   const navigate = useNavigate();
-  const { inventory, getLowStockItems, getExpiringItems, loading: inventoryLoading } = useInventory();
+  const { getLowStockItems, loading: inventoryLoading } = useInventory();
   const { orders, loading: ordersLoading } = useOrders();
   const { clinics, loading: clinicsLoading } = useClinics();
 
   // Calculate dashboard data from real Firebase data
   const lowStockAlerts = getLowStockItems(20).slice(0, 3); // Show top 3 alerts
-  const expiringItems = getExpiringItems(30);
-
-  // Calculate statistics
-  const totalOrders = orders.length;
-  const completedOrders = orders.filter(order => order.status === 'Completed').length;
-  const pendingOrders = orders.filter(order => order.status === 'Pending').length;
-  const totalRevenue = orders
-    .filter(order => order.status === 'Completed')
-    .reduce((sum, order) => sum + (order.total || 0), 0);
 
   const getStatusBadge = (status) => {
     const styles = {
@@ -95,10 +84,6 @@ function Dashboard() {
 
   const handleReorderNow = (alertId) => {
     alert(`Reorder Now functionality - This would reorder item ${alertId}`);
-  };
-
-  const handleQuickAction = (action) => {
-    alert(`${action} functionality - This would perform the ${action.toLowerCase()} action`);
   };
 
   if (inventoryLoading || ordersLoading || clinicsLoading) {

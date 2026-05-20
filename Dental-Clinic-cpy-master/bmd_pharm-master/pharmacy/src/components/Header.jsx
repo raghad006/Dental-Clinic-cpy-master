@@ -11,7 +11,6 @@ const Header = () => {
 
   // Read branch from sessionStorage (set by PharmacyLogin)
   const branchName = sessionStorage.getItem('pharmacy_branch_name') || 'Pharmacy';
-  const branchId   = sessionStorage.getItem('pharmacy_branch')      || '';
 
   const handleLogout = () => {
     setShowMenu(false);

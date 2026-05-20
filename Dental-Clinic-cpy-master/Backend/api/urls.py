@@ -22,7 +22,8 @@ from .views import (
     PrescriptionApprovalDetailView,
     PrescriptionApproveView,
     PrescriptionInventoryCheckView,
-    PrescriptionAlternativesView,
+    MedicineSuggestionsView,
+    MedicineSubstitutesView,
 )   
 from . import views
 from .views import StartExaminationView , DentalExaminationListView , SaveDentalChartView
@@ -32,7 +33,6 @@ router = DefaultRouter()
 router.register(r"appointments", AppointmentViewSet, basename="appointments")
 
 router.register(r"dental-examinations", DentalExaminationViewSet, basename="dental-examinations")
-
 
 urlpatterns = [
     path('examinations/dental-examinations/<int:examination_id>/save-chart/', SaveDentalChartView.as_view(), name='save-dental-chart'),
@@ -57,16 +57,20 @@ urlpatterns = [
     path('clinic-patient/<str:patient_id>/prescriptions/', PrescriptionCreateView.as_view(), name='prescription-create'),
     path('prescriptions/<int:pk>/send-to-pharmacy/', views.PrescriptionSendToPharmacyView.as_view(), name='prescription-send-to-pharmacy'),
     path('prescriptions/<int:pk>/sync-pharmacy-status/', views.PrescriptionSyncPharmacyStatusView.as_view(), name='prescription-sync-pharmacy-status'),
-    path('prescriptions/<int:pk>/dispense/', views.PrescriptionDispenseView.as_view(), name='prescription-dispense'),
     path('prescriptions/<int:pk>/send-whatsapp/', PrescriptionSendWhatsAppView.as_view(), name='prescription-send-whatsapp'),
     path('prescriptions/<int:pk>/', views.PrescriptionDetailView.as_view()),  # detail/update/delete
+    path('prescription-items/<int:item_id>/approve-substitute/', views.PrescriptionItemApproveSubstituteView.as_view(), name='prescription-item-approve-substitute'),
+    path('prescription-items/<int:item_id>/reject-substitute/', views.PrescriptionItemRejectSubstituteView.as_view(), name='prescription-item-reject-substitute'),
+    path('prescription-items/<int:item_id>/replace-with-substitute/', views.PrescriptionItemReplaceWithSubstituteView.as_view(), name='prescription-item-replace-with-substitute'),
     # WhatsApp approval (public — no auth)
     path('prescriptions/approve/<uuid:token>/', PrescriptionApprovalDetailView.as_view(), name='prescription-approval-detail'),
     path('prescriptions/approve/<uuid:token>/action/', PrescriptionApproveView.as_view(), name='prescription-approve-action'),
     # Inventory check
     path('prescriptions/check-inventory/', PrescriptionInventoryCheckView.as_view(), name='prescription-check-inventory'),
-    # SNOMED alternatives (used by pharmacy substitute modal)
-    path('prescriptions/alternatives/', PrescriptionAlternativesView.as_view(), name='prescription-alternatives'),
+    # Medicine suggestions (SNOMED-based autocomplete)
+    path('medicines/suggestions/', MedicineSuggestionsView.as_view(), name='medicine-suggestions'),
+    # Medicine substitutes (curated database lookup — all meds in a prescription)
+    path('medicines/substitutes/', MedicineSubstitutesView.as_view(), name='medicine-substitutes'),
     # ---------------- Doctors ----------------
 
     path("staff/", DoctorListView.as_view(), name="doctor-list"),
